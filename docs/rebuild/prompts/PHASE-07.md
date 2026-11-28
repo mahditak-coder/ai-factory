@@ -94,3 +94,6 @@ Real producer-connected revision, mandatory decision fingerprint, true idempoten
 
 ## Final closure record (append-only)
 Re-audit defects fixed; 74 Phase 07 tests and 731 core tests PASS. Live model/CI/browser/cross-process stage execution NOT TESTED. Phase 07 submitted for independent review; Phase 08 NOT started.
+
+## Final gate record (append-only)
+Rubric completeness, real crash recovery, cross-process locking and atomic persistence proven with real subprocess tests; 742 core tests PASS. Phase 07 submitted for independent review; Phase 08 NOT started.

@@ -63,6 +63,10 @@ class FinalTest(unittest.TestCase):
         workflow.create(PROJECT, "webapp", "build real artifact with evidence",
                         dag=[{"id": STAGE, "role": "developer", "title": "p",
                               "kind": "code", "deps": []}])
+        with workflow._LOCK:
+            items = workflow._load()
+            next(iter(items.values()))["critic_required"] = True
+            workflow._save(items)
         self._produce("x")
         self.root = root
 

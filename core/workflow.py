@@ -7,11 +7,14 @@ artifact version. Questions and revision history survive refresh/reconnect.
 from __future__ import annotations
 
 import hashlib
+from contextlib import contextmanager
 import json
 import os
 import secrets
 import threading
 import time
+import fcntl
+import secrets
 from pathlib import Path
 
 import core.config as config
@@ -53,9 +56,49 @@ def _load() -> dict:
         return {}
 
 
-def _save(items: dict) -> None:
+@contextmanager
+def _store_lock():
+    """Cross-process lock for the whole workflow state store."""
     _STORE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = _STORE.with_suffix(".json.tmp")
+    fd = os.open(str(_STORE) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _stage_lock(project: str, stage_id: str):
+    """Per-stage cross-process lock for guard + claim."""
+    key = hashlib.sha256((project + "|" + stage_id).encode()).hexdigest()[:18]
+    path = _STORE.parent / ("stage-" + key + ".lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
+
+
+def _save(items: dict) -> None:
+    """Atomic write with a UNIQUE temp file (caller holds the store lock)."""
+    _STORE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _STORE.parent / ("%s.%d.%d.%s.tmp" % (
+        _STORE.name, os.getpid(), threading.get_ident(), secrets.token_hex(6)))
     tmp.write_text(__import__("json").dumps(items[-200:] if isinstance(items, list)
                                              else items, ensure_ascii=False, indent=1),
                    encoding="utf-8")
@@ -98,13 +141,9 @@ def _pid_alive(pid: object) -> bool:
 
 
 def recover_stale(project: str = "") -> list[str]:
-    """Recover RUNNING stages whose worker is gone (e.g. after a crash).
-
-    No artifact or version is removed; only the run lease is cleared and the
-    stage is reopened for an explicitly retried execution.
-    """
+    """Recover RUNNING stages whose worker is gone (e.g. after a crash)."""
     recovered: list[str] = []
-    with _LOCK:
+    with _LOCK, _store_lock():
         items = _load()
         changed = False
         for wid, rec in items.items():
@@ -113,9 +152,8 @@ def recover_stale(project: str = "") -> list[str]:
             if wid in _ACTIVE:
                 continue
             for st in rec.get("stages") or []:
-                if st.get("status") != RUNNING:
-                    continue
-                if _pid_alive(st.get("run_pid")):
+                if st.get("status") != RUNNING or \
+                        _pid_alive(st.get("run_pid")):
                     continue
                 token = str(st.get("run_token") or "stale")
                 st["status"] = REVISION
@@ -151,8 +189,7 @@ def create(project: str, product_type: str = "", goal: str = "",
             "goal": str(goal)[:1200], "dag": [dict(s) for s in dag],
             "critic_required": bool(
                 any(str(st.get("role")) == "independent-critic"
-                    for st in (dag or [])) or
-                _critic_flag_enabled()),
+                    for st in (dag or []))),
             "stages": [{"id": s["id"], "role": s["role"], "title": s["title"],
                         "kind": s["kind"], "tool": s.get("tool"),
                         "deps": list(s["deps"]), "status": PENDING,
@@ -167,7 +204,8 @@ def create(project: str, product_type: str = "", goal: str = "",
         _history(rec, "workflow-created", rec["current_stage"],
                  "%d stages" % len(dag))
         items[wid] = rec
-        _save(items)
+        with _store_lock():
+            _save(items)
         return rec
 
 
@@ -185,7 +223,7 @@ def get(wid: str) -> dict | None:
 
 
 def _mutate(wid: str, fn):
-    with _LOCK:
+    with _LOCK, _store_lock():
         items = _load()
         rec = items.get(wid)
         if rec is None:
@@ -296,19 +334,19 @@ def guard(project: str, stage_id: str, token: str = "") -> dict:
 def run_stage(project: str, stage_id: str, token: str = "", executor=None,
               goal: str = "") -> dict:
     """Execute ONE stage; on success STOP and wait for explicit user review."""
-    g = guard(project, stage_id, token)
-    if g.get("status") == opstatus.PASS and g.get("idempotent"):
-        return g
-    if g.get("status") != "ok":
-        return g
-    wid = g["wid"]
-    # Atomic claim: guard() checked _ACTIVE before this line, so two callers
-    # could both pass. Claim the stage under the same lock before any work.
-    with _LOCK:
-        if wid in _ACTIVE:
-            return {"status": opstatus.BLOCKED,
-                    "error": "stage-already-running"}
-        _ACTIVE.add(wid)
+    # Cross-process: guard + claim are one critical section.
+    with _stage_lock(project, stage_id):
+        g = guard(project, stage_id, token)
+        if g.get("status") == opstatus.PASS and g.get("idempotent"):
+            return g
+        if g.get("status") != "ok":
+            return g
+        wid = g["wid"]
+        with _LOCK:
+            if wid in _ACTIVE:
+                return {"status": opstatus.BLOCKED,
+                        "error": "stage-already-running"}
+            _ACTIVE.add(wid)
     rec = get(wid)
     s = _stage(rec, stage_id)
     def begin(r, items):

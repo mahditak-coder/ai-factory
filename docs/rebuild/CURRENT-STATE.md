@@ -238,3 +238,6 @@ Phase 07 is submitted for final independent review; the implementing agent does 
 ## Phase 07 final closure re-audit (append-only)
 - Governed approval is now a workflow-level fail-closed policy; `decide()` is the complete gate; verdict/score/conflict integrity, multilingual relevance, atomic artifacts, crash recovery and stable review identity were fixed.
 - Tests: Phase 07 74/74; full core 731/731; JS 5/5. Live model, different-model independence, CI, real browser and cross-process stage execution NOT TESTED.
+## Phase 07 final acceptance gate (append-only)
+- Rubric completeness, real process-kill/restart recovery, cross-process workflow locking and artifact/sidecar/ledger atomicity fixed and proven with real subprocess tests.
+- Tests: gate 11/11, Phase 07 74/74, full core 742/742. Live model/CI/browser NOT TESTED.

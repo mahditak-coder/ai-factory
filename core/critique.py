@@ -38,7 +38,8 @@ _LEDGER = config.PROJECT_ROOT / "data" / "decision_ledger.json"
 _KINDS = ("review", "verdict", "revision", "hold", "decision",
           "invalidation", "conflict", "migration", "decision-pending",
           "decision-recovered", "decision-approved", "revision-pending",
-          "revision-complete")
+          "revision-complete", "crash-pending", "crash-done",
+          "review-restart")
 
 
 class CritiqueError(RuntimeError):
@@ -127,10 +128,109 @@ def entries(project: str = "", kind: str = "") -> list[dict]:
 
 def _latest(entry_id: str) -> dict | None:
     found = [e for e in _load()["entries"] if e.get("id") == entry_id]
-    return found[-1] if found else None
+    if not found:
+        return None
+    row = dict(found[-1])
+    restarts = [e for e in _load()["entries"]
+                if e.get("kind") == "review-restart" and
+                e.get("review_id") == entry_id]
+    if restarts and row.get("kind") == "review":
+        row["critic_run_key"] = restarts[-1].get("critic_run_key",
+                                                  row.get("critic_run_key"))
+        row["critic_run_token"] = restarts[-1].get("critic_run_token",
+                                                    row.get("critic_run_token"))
+    return row
 
 
 # --------------------------------------------------------------- activation
+_CRASH_ENV = "AF_PHASE07_CRASH_AT"
+
+
+def _crash_marker_id(project: str, name: str, payload: dict | None) -> str:
+    return "jp-" + name + "-" + hashlib.sha256(
+        (project + name + json.dumps(payload or {}, sort_keys=True,
+                                     default=str)).encode()).hexdigest()[:14]
+
+
+def _mark_crash_done(project: str, name: str, payload: dict) -> None:
+    marker = _crash_marker_id(project, name, payload)
+    with _lock():
+        current = _load()
+        if not any(e.get("id") == "done-" + marker
+                   for e in current["entries"]):
+            current["entries"].append({
+                "id": "done-" + marker, "kind": "crash-done",
+                "project": project, "pending_id": marker,
+                "seq": len(current["entries"]) + 1,
+                "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
+            _save(current)
+
+
+def _crash_point(name: str, project: str = "", payload: dict | None = None) -> None:
+    """Write a durable recovery marker, then optionally terminate the process."""
+    if project:
+        entry = {"id": _crash_marker_id(project, name, payload),
+                 "kind": "crash-pending", "project": project,
+                 "phase": name, "payload": payload or {}, "status": "PENDING"}
+        with _lock():
+            current = _load()
+            if not any(e.get("id") == entry["id"]
+                       for e in current["entries"]):
+                entry["seq"] = len(current["entries"]) + 1
+                entry["at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+                current["entries"].append(entry)
+                _save(current)
+    if os.environ.get(_CRASH_ENV) == name:
+        os._exit(97)
+
+
+def recover_crash(project: str) -> dict:
+    """Finish interrupted writes from disk after a real process restart."""
+    with _lock():
+        done = {e.get("pending_id") for e in entries(project, "crash-done")}
+        markers = [e for e in entries(project, "crash-pending")
+                   if e["id"] not in done]
+    recovered = []
+    for marker in markers:
+        phase, data = marker.get("phase"), marker.get("payload") or {}
+        if phase in ("artifact-create", "sidecar-write"):
+            rel = str(data.get("path") or "")
+            if rel:
+                target = paths.project_path(project, rel)
+                if not target.is_file() and data.get("content"):
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(data["content"], encoding="utf-8")
+                side = Path(str(target) + ".json")
+                if not side.is_file() and data.get("record"):
+                    side.write_text(json.dumps(data["record"],
+                                               ensure_ascii=False, indent=1),
+                                    encoding="utf-8")
+        elif phase == "verdict-ledger":
+            verdict = data.get("verdict")
+            if verdict and not any(e.get("id") == verdict.get("id")
+                                   for e in entries(project, "verdict")):
+                _append(verdict)
+        elif phase in ("version-register", "ledger-update"):
+            info = _stage_artifact(project, str(data.get("stage_id") or ""))
+            _complete_revision(project, str(data.get("stage_id") or ""), info,
+                               str(data.get("path") or ""),
+                               str(data.get("sha256") or ""),
+                               str(data.get("review_id") or ""))
+        with _lock():
+            current = _load()
+            if not any(e.get("id") == "done-" + marker["id"]
+                       for e in current["entries"]):
+                done_entry = {"id": "done-" + marker["id"],
+                              "kind": "crash-done", "project": project,
+                              "pending_id": marker["id"],
+                              "seq": len(current["entries"]) + 1,
+                              "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+                current["entries"].append(done_entry)
+                _save(current)
+        recovered.append(phase)
+    return {"ok": True, "recovered": recovered}
+
+
 def critic_enabled() -> bool:
     """Fail closed: critic is opt-in for workflows that create a critic stage."""
     try:
@@ -157,8 +257,37 @@ def set_critic_flag(enabled: bool) -> dict:
 
 
 # --------------------------------------------------------- immutable artifacts
+def _artifact_lock(project: str, rel_path: str):
+    key = hashlib.sha256((project + "|" + rel_path).encode()).hexdigest()[:18]
+    path = _LEDGER.parent / ("artifact-" + key + ".lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return _decision_file_lock_for(path)
+
+
+@contextmanager
+def _decision_file_lock_for(path: Path):
+    fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
+
+
 def immutable_artifact(project: str, rel_path: str, content: str,
                        meta: dict) -> dict:
+    with _artifact_lock(project, rel_path):
+        return _immutable_unlocked(project, rel_path, content, meta)
+
+
+def _immutable_unlocked(project: str, rel_path: str, content: str,
+                        meta: dict) -> dict:
     """Atomically create a versioned artifact and its hashed sidecar."""
     base = paths.project_path(project, rel_path)
     if not isinstance(content, str) or not content.strip():
@@ -169,6 +298,9 @@ def immutable_artifact(project: str, rel_path: str, content: str,
         version += 1
         target = base.with_name("%s-v%d%s" % (base.stem, version, base.suffix))
     target.parent.mkdir(parents=True, exist_ok=True)
+    rel_target = target.relative_to(paths.project_dir(project)).as_posix()
+    _crash_point("artifact-create", project,
+                 {"path": rel_target, "content": content})
     data = content.encode("utf-8")
     tmp = target.parent / (".%s.%d.%s.tmp" %
                            (target.name, os.getpid(), secrets.token_hex(6)))
@@ -199,6 +331,8 @@ def immutable_artifact(project: str, rel_path: str, content: str,
               "version": version, "sha256": sha, "bytes": target.stat().st_size,
               **meta}
     sidecar = Path(str(target) + ".json")
+    _crash_point("sidecar-write", project,
+                 {"path": rel_target, "record": record})
     side_tmp = Path(str(sidecar) + "." + secrets.token_hex(6) + ".tmp")
     try:
         side_tmp.write_text(json.dumps(record, ensure_ascii=False, indent=1),
@@ -207,6 +341,10 @@ def immutable_artifact(project: str, rel_path: str, content: str,
     finally:
         if side_tmp.exists():
             side_tmp.unlink()
+    _mark_crash_done(project, "artifact-create",
+                     {"path": rel_target, "content": content})
+    _mark_crash_done(project, "sidecar-write",
+                     {"path": rel_target, "record": record})
     return record
 
 
@@ -390,7 +528,19 @@ def start_review(project: str, workflow_id: str, stage_id: str,
     ).encode()).hexdigest()[:24]
     existing = _latest(rid)
     if existing is not None and existing.get("kind") == "review":
-        return dict(existing)
+        stale = se.reject_stale(project, ROLE,
+                                existing.get("critic_run_token", ""))
+        if stale.get("accepted"):
+            return dict(existing)
+        # Restart after a crashed reviewer: new canonical lease, same verdict
+        # identity, updated token on a NEW append-only review entry.
+        run = se.start_run(project, ROLE, supersede=True)
+        _append({"id": "restart-" + rid + "-" + run["token"][:6],
+                 "kind": "review-restart", "project": project,
+                 "review_id": rid, "critic_run_key": run["key"],
+                 "critic_run_token": run["token"]})
+        return dict(existing, critic_run_key=run["key"],
+                    critic_run_token=run["token"])
     run = se.start_run(project, ROLE, supersede=True)
     review = {"id": rid, "kind": "review", "project": project,
               "workflow_id": workflow_id, "stage_id": stage_id,
@@ -441,16 +591,25 @@ def record_verdict(review_id: str, run_token: str, findings: list,
     if not validation["ok"]:
         raise CritiqueError("finding-validation-failed:" +
                             ",".join(validation["problems"][:3]))
+    mandatory = list(review.get("acceptance_criteria") or [])
+    supplied = [_criterion_id(c) for c in rubric.get("criteria") or []]
+    if supplied != mandatory:
+        raise CritiqueError("rubric-criteria-incomplete-or-substituted")
+    expected_weight = round(1.0 / max(1, len(mandatory)), 6)
     real_path = review["artifact_path"]
     content = paths.project_path(review["project"], real_path).read_text(
         encoding="utf-8")
     for c in rubric.get("criteria") or []:
         cid = _criterion_id(c)
+        if float(c.get("weight") or 0) != expected_weight:
+            raise CritiqueError("rubric-weight-mismatch:" + cid)
         real = _check_criterion(cid, content, review["project"], real_path,
                                 review["artifact_sha256"])
         if float(c.get("score") or 0) != real["score"] or \
                 str(c.get("status") or "") != real["status"]:
             raise CritiqueError("rubric-score-mismatch:" + cid)
+        if [str(x) for x in (c.get("evidence") or [])] != real["evidence"]:
+            raise CritiqueError("rubric-evidence-mismatch:" + cid)
     conflicts = [c for c in entries(review["project"], "conflict")
                  if c.get("review_id") == review_id or
                  c.get("stage_id") == review["stage_id"]]
@@ -479,7 +638,11 @@ def record_verdict(review_id: str, run_token: str, findings: list,
                "checks": rubric.get("criteria") or [],
                "artifact_path": review["artifact_path"],
                "decision": evaluation["decision"], "cycle": review["cycle"]}
+    _crash_point("verdict-ledger", review["project"],
+                     {"verdict": verdict})
     _append(verdict)
+    _mark_crash_done(review["project"], "verdict-ledger",
+                         {"verdict": verdict})
     se.record_result(review["project"], ROLE, run_token,
                      opstatus.PASS if evaluation["decision"] != "reject"
                      else opstatus.FAIL, [art["path"]])
@@ -1170,12 +1333,16 @@ def _complete_revision(project: str, stage_id: str, info: dict,
     from core import workflow
     key = _series_key(project, stage_id)
     versions = workflow.by_project(project)["stages"][0]["versions"]
+    crash_data = {"stage_id": stage_id, "path": rel, "sha256": sha,
+                  "review_id": review_id}
+    _crash_point("version-register", project, crash_data)
     if not any(a.get("path") == rel and a.get("sha256") == sha
                for v in versions for a in v.get("artifacts", [])):
         wf = workflow.record_external_version(project, stage_id, rel, sha,
                                               "producer-revision:%s" % review_id)
         if wf.get("status") != opstatus.PASS:
             raise CritiqueError("workflow-version-rejected")
+    _crash_point("ledger-update", project, crash_data)
     if not any(e.get("series_key") == key and e.get("new_sha256") == sha
                for e in entries(project, "revision")):
         cycle = _series_cycle(project, stage_id) + 1
@@ -1194,6 +1361,8 @@ def _complete_revision(project: str, stage_id: str, info: dict,
         _append({"id": "done-" + pend["id"], "kind": "revision-complete",
                  "project": project, "stage_id": stage_id,
                  "pending_id": pend["id"]})
+    _mark_crash_done(project, "version-register", crash_data)
+    _mark_crash_done(project, "ledger-update", crash_data)
     invalidate(project, info["path"], sha)
     return {"status": opstatus.PASS, "ok": True}
 
@@ -1236,15 +1405,20 @@ def _hold(project: str, stage_id: str, review_id: str, reason: str) -> dict:
 
 
 def run_series(project: str, stage_id: str, producer_executor=None) -> dict:
-    """Bounded, concurrency-safe Producer→Critic→revision→Critic series."""
     if not critic_enabled():
         raise CritiqueError("critic-not-enabled")
+    with _series_lock(project, stage_id):
+        return _run_series_locked(project, stage_id, producer_executor)
+
+
+def _run_series_locked(project: str, stage_id: str, producer_executor=None) -> dict:
+    recover_crash(project)
     recover_revision(project, stage_id)
     info = _stage_artifact(project, stage_id)
-    key = _series_key(project, stage_id)
     if _series_cycle(project, stage_id) >= MAX_CYCLES:
-        hold = _hold(project, stage_id, "series", "three-cycles-exhausted")
-        return {"ok": True, "status": "HOLD", "rounds": [], "hold": hold}
+        return {"ok": True, "status": "HOLD", "rounds": [],
+                "hold": _hold(project, stage_id, "series",
+                              "three-cycles-exhausted")}
     prior = [e for e in reversed(entries(project, "verdict"))
              if e.get("stage_id") == stage_id and
              e.get("reviewed_sha256") == info["sha256"] and
@@ -1260,41 +1434,42 @@ def run_series(project: str, stage_id: str, producer_executor=None) -> dict:
                             "review_id": prior[0].get("review_id")}],
                 "final": {"review": {"id": prior[0].get("review_id")},
                           "verdict": prior[0]}, "idempotent": True}
-    with _series_lock(project, stage_id):
-        rounds = []
-        for cycle in range(1, MAX_CYCLES + 1):
-            used = _series_cycle(project, stage_id)
-            if used >= MAX_CYCLES:
-                hold = _hold(project, stage_id, "series",
-                             "three-cycles-exhausted")
-                return {"ok": True, "status": "HOLD", "rounds": rounds,
-                        "hold": hold}
-            review = execute_review(project, stage_id)
-            rounds.append({"cycle": used + 1, "artifact_sha256":
-                           review["artifact_sha256"],
-                           "decision": review["verdict"]["decision"],
-                           "review_id": review["review"]["id"]})
-            if review["verdict"]["decision"] == "pass":
-                return {"ok": True, "status": "READY_FOR_HUMAN_DECISION",
-                        "rounds": rounds, "final": review}
-            if used + 1 >= MAX_CYCLES:
-                hold = _hold(project, stage_id, review["review"]["id"],
-                             "three-cycles-exhausted")
-                return {"ok": True, "status": "HOLD", "rounds": rounds,
-                        "final": review, "hold": hold}
-            try:
-                revised = _revise_unlocked(
-                    project, stage_id, review["review"]["id"],
-                    review["findings"], str(workflow_goal(project)),
-                    producer_executor)
-            except CritiqueError as exc:
-                hold = _hold(project, stage_id, review["review"]["id"],
-                             "revision-failed:" + str(exc)[:80])
-                return {"ok": False, "status": "HOLD", "rounds": rounds,
-                        "final": review, "hold": hold, "reason": str(exc)}
-            rounds[-1]["revision_sha256"] = revised["artifact"]["sha256"]
-        hold = _hold(project, stage_id, "series", "three-cycles-exhausted")
-        return {"ok": True, "status": "HOLD", "rounds": rounds, "hold": hold}
+    rounds = []
+    for cycle in range(1, MAX_CYCLES + 1):
+        used = _series_cycle(project, stage_id)
+        if used >= MAX_CYCLES:
+            hold = _hold(project, stage_id, "series",
+                         "three-cycles-exhausted")
+            return {"ok": True, "status": "HOLD", "rounds": rounds,
+                    "hold": hold}
+        review = execute_review(project, stage_id)
+        rounds.append({"cycle": used + 1, "artifact_sha256":
+                       review["artifact_sha256"],
+                       "decision": review["verdict"]["decision"],
+                       "review_id": review["review"]["id"]})
+        if review["verdict"]["decision"] == "pass":
+            return {"ok": True, "status": "READY_FOR_HUMAN_DECISION",
+                    "rounds": rounds, "final": review}
+        if used + 1 >= MAX_CYCLES:
+            hold = _hold(project, stage_id, review["review"]["id"],
+                         "three-cycles-exhausted")
+            return {"ok": True, "status": "HOLD", "rounds": rounds,
+                    "final": review, "hold": hold}
+        try:
+            revised = _revise_unlocked(
+                project, stage_id, review["review"]["id"],
+                review["findings"], str(workflow_goal(project)),
+                producer_executor)
+        except CritiqueError as exc:
+            hold = _hold(project, stage_id, review["review"]["id"],
+                         "revision-failed:" + str(exc)[:80])
+            return {"ok": False, "status": "HOLD", "rounds": rounds,
+                    "final": review, "hold": hold, "reason": str(exc)}
+        rounds[-1]["revision_sha256"] = revised["artifact"]["sha256"]
+    hold = _hold(project, stage_id, "series", "three-cycles-exhausted")
+    return {"ok": True, "status": "HOLD", "rounds": rounds, "hold": hold}
+
+
 
 
 def workflow_goal(project: str) -> str:

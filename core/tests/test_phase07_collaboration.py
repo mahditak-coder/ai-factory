@@ -189,7 +189,8 @@ class CritiqueTest(unittest.TestCase):
                 critique.record_verdict(review["id"], token, [],
                                         self._rubric(5.0), self.session)
         self.assertTrue("self-approve" in str(ctx.exception) or
-                        "rubric-score-mismatch" in str(ctx.exception))
+                        "rubric-score-mismatch" in str(ctx.exception) or
+                    "rubric-criteria-incomplete" in str(ctx.exception))
 
     def test_12_immutable_artifact_and_lineage(self):
         a1 = critique.immutable_artifact(PROJECT, "spec/review.md", "v1",

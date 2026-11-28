@@ -204,3 +204,30 @@ Tests: new final2 suite 12/12; Phase 07 total 74/74; full core **731/731 PASS**
 Honest remaining limitations: no live Critic model turn (structural-only review;
 semantic quality NOT VERIFIED); different-model independence NOT claimed; CI,
 real browser and cross-process simultaneous *stage execution* NOT TESTED.
+
+## FINAL ACCEPTANCE GATE — real processes, crash recovery, cross-process locks
+
+Continues from `d08ea35f0a91e1c4d75355796998aaad94d2a555`.
+
+Fixed blocking gaps:
+- Rubric completeness: mandatory criteria are derived from the Review; partial,
+  reordered, duplicated, substituted and fabricated criteria are rejected;
+  scores/weights/evidence recomputed from real artifact bytes.
+- Crash safety: durable crash markers/journal at artifact creation, sidecar
+  write, version registration, ledger update and verdict write; fresh-process
+  recovery verified after `os._exit(97)` at each boundary; repeated recovery
+  is idempotent. Artifact writes use looped write + fsync + atomic replace.
+- Cross-process locking: workflow state store and per-stage guard+claim use
+  `fcntl.flock`; unique temp files for state; real multiprocessing tests prove
+  one winner and no duplicate accepted version.
+- Consistency: artifact, sidecar, workflow version and ledger are completed
+  together; approval re-hashes real bytes and requires a bound governed
+  decision; decisions bind project/workflow/stage/version/SHA/review/actor.
+
+Tests: gate suite 11/11 (real subprocesses and real process exits); Phase 07
+74/74; full core **742/742 PASS** (74.211s); JS 5/5; `py_compile` and
+`git diff --check` clean.
+
+NOT TESTED: live semantic Critic/model turn (structural review only, semantic
+quality NOT VERIFIED), different-model independence, CI, real browser E2E,
+external integrations. No external blocker for the in-repository work.
