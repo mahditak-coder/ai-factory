@@ -268,11 +268,12 @@ class Handler(BaseHTTPRequestHandler):
         trace = "af-" + _secrets.token_hex(4)
         diag = None
         if stage:          # oc/chat-path errors get a full honest diagnosis
-            diag = errreason.explain(status, message, tag=tag, stage=stage)
+            diag = errreason.explain(status, errreason.redact(message),
+                                 tag=tag, stage=stage)
         safe = errreason.redact(message)
         log.error("HTTP %s %s -> %s: %s [trace=%s]", self.command, self.path,
                   status, safe, trace)
-        body = {"ok": False, "error": message, "trace": trace}
+        body = {"ok": False, "error": safe, "trace": trace}
         if diag:
             diag["trace"] = trace
             body["diag"] = diag
@@ -336,7 +337,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _read_json(self) -> dict | None:
         length = int(self.headers.get("Content-Length") or 0)
-        if length > MAX_BODY_BYTES:
+        if length < 0 or length > MAX_BODY_BYTES:
             return None
         raw = self.rfile.read(length) if length else b"{}"
         try:
@@ -2900,10 +2901,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._error(400, "پروژه نامعتبر")
                 return
             path = Path(q.get("path", ""))
-            # the path must be exactly an export of this project
+            # the RESOLVED path must be exactly an export of this project
             exports_dir = EXPORTS_DIR.resolve()
-            if path.parent != exports_dir or not path.is_file() \
-               or not path.name.startswith(project + "-") or path.suffix != ".zip":
+            resolved = path.resolve()
+            if resolved.parent != exports_dir or not resolved.is_file() \
+               or not resolved.name.startswith(project + "-") \
+               or resolved.suffix != ".zip":
                 self._error(403, "فایل خروجی مجاز نیست")
                 return
             body = path.read_bytes()

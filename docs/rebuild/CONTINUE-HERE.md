@@ -42,3 +42,6 @@ Phase 07 final gate executed; full core 742/742 PASS including real process-kill
 
 ## Current pointer (append-only, two-finding closure)
 Phase 07 two findings closed; full core 745/745 PASS. Phase 07 awaits independent review; Phase 08 NOT authorized.
+
+## Current pointer (append-only, Phase 08)
+Phase 08 ACTIVE on `rebuild/phase-08-quality-security`; last accepted phase 07 at `27a3395…`. Full core suite 758/758 PASS. Phase 09 NOT authorized.

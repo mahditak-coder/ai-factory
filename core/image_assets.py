@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import secrets
 import time
 from pathlib import Path
 
@@ -34,11 +36,20 @@ def save(project: str, rel_base: str, data: bytes, meta: dict) -> dict:
     base = paths.project_path(project, rel)              # path restriction
     version = 1
     candidate = base
-    while candidate.exists():
-        version += 1
-        candidate = base.with_name("%s-v%d.png" % (base.stem, version))
     candidate.parent.mkdir(parents=True, exist_ok=True)
-    candidate.write_bytes(data)
+    while True:
+        try:
+            fd = os.open(str(candidate), os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                         0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            break
+        except FileExistsError:
+            version += 1
+            candidate = base.with_name(
+                "%s-v%d%s" % (base.stem, version, base.suffix))
     record = {"schema": "af-image-asset-1.0", "project": project,
               "path": candidate.relative_to(paths.project_dir(project)).as_posix(),
               "version": version, "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -46,6 +57,16 @@ def save(project: str, rel_base: str, data: bytes, meta: dict) -> dict:
               "mode": info["mode"], "bytes": info["bytes"], **meta}
     sidecar = Path(str(candidate) + ".json")
     if not sidecar.exists():
-        sidecar.write_text(json.dumps(record, ensure_ascii=False, indent=1),
-                           encoding="utf-8")
+        side_tmp = Path(str(sidecar) + "." + secrets.token_hex(6) + ".tmp")
+        try:
+            fd = os.open(str(side_tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                         0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(record, fh, ensure_ascii=False, indent=1)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(str(side_tmp), str(sidecar))
+        finally:
+            if side_tmp.exists():
+                side_tmp.unlink()
     return record

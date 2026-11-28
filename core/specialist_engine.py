@@ -590,6 +590,7 @@ def lease_fence(project: str, role_id: str, run_token: str):
         rid = resolve_id(role_id)
         expected = "%s:%s:%s" % (project, rid, run_token)
         current = _current_run_key(data, project, rid)
+        _save_unlocked(data)   # persist stale-lease resolution
         if current != expected:
             raise EngineError("lease-fence-rejected:stale-run")
         yield
@@ -602,6 +603,7 @@ def reject_stale(project: str, role_id: str, run_token: str) -> dict:
         rid = resolve_id(role_id)
         key = "%s:%s:%s" % (project, rid, run_token)
         current = _current_run_key(data, project, rid)
+        _save_unlocked(data)   # persist stale-lease resolution
         if current != key:
             return {"accepted": False, "reason": "stale-run-rejected"}
         return {"accepted": True, "reason": "current-run", "key": key}
@@ -689,5 +691,10 @@ def engine_mode() -> str:
 def set_engine_mode(mode: str) -> dict:
     if mode not in ("canonical", "legacy"):
         raise EngineError("invalid-engine-mode")
-    _atomic_write(_FLAGS, json.dumps({"mode": mode}, ensure_ascii=False))
+    with _engine_lock():
+        _atomic_write(_FLAGS, json.dumps({"mode": mode}, ensure_ascii=False))
+        try:
+            os.chmod(_FLAGS, 0o600)
+        except OSError:
+            pass
     return {"mode": mode}

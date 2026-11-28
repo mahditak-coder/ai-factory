@@ -69,9 +69,12 @@ def load_token() -> str:
     except OSError:
         pass
     token = secrets.token_urlsafe(24)
-    path.write_text(token, encoding="utf-8")
-    os.chmod(path, 0o600)
     os.chmod(config.LOGS_DIR, 0o700)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(token)
+        fh.flush()
+        os.fsync(fh.fileno())
     return token
 
 

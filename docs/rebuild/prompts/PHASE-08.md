@@ -72,3 +72,5 @@ Quality framework accepted, tests pass, phase commit.
 ## Completion gate
 This phase is DONE only when all deliverables, tests, evidence, document updates and a separate commit are verified. A written report without implementation and evidence is NOT DONE.
 
+## Execution record (append-only)
+Phase 08 executed on `rebuild/phase-08-quality-security`; 13 security findings fixed, 758 core tests PASS. Live provider/CI/browser NOT TESTED. Phase 09 NOT started.

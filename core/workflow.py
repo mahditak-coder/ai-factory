@@ -177,7 +177,7 @@ def _critic_flag_enabled() -> bool:
 
 def create(project: str, product_type: str = "", goal: str = "",
            dag: list[dict] | None = None) -> dict:
-    with _LOCK:
+    with _LOCK, _store_lock():
         items = _load()
         for rec in items.values():
             if rec.get("project") == project:
@@ -204,8 +204,7 @@ def create(project: str, product_type: str = "", goal: str = "",
         _history(rec, "workflow-created", rec["current_stage"],
                  "%d stages" % len(dag))
         items[wid] = rec
-        with _store_lock():
-            _save(items)
+        _save(items)
         return rec
 
 

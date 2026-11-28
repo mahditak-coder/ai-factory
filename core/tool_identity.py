@@ -107,7 +107,11 @@ def issue_service_capability(service_id: str, project: str, tool_id: str,
                                 (tool_id, scope))
 
     token = secrets.token_urlsafe(24)
+    now = time.time()
     with _LOCK:
+        for stale in [k for k, v in _CAPS.items()
+                      if v.get("expires", 0) <= now]:
+            _CAPS.pop(stale, None)
         _CAPS[token] = {"project": str(project), "tool_id": str(tool_id),
                         "scope": str(scope),
                         "expires": time.time() + max(1, int(ttl_s)),

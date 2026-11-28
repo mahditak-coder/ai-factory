@@ -129,11 +129,12 @@ def save_dest(cfg: dict) -> dict:
         host = str(cfg.get("host", "")).strip()
         user = str(cfg.get("user", "")).strip()
         path = str(cfg.get("path", "")).strip()
-        if not host or any(c.isspace() for c in host):
+        import re as _re
+        if not host or not _re.fullmatch(r"[A-Za-z0-9._-]{1,253}", host):
             raise DeployError("host نامعتبر")
-        if not user or any(c.isspace() for c in user):
+        if not user or not _re.fullmatch(r"[A-Za-z0-9._-]{1,64}", user):
             raise DeployError("user نامعتبر")
-        if not path.startswith("/") or any(c.isspace() for c in path):
+        if not _re.fullmatch(r"/[A-Za-z0-9._/-]*", path):
             raise DeployError("path مقصد remote باید مسیر مطلق بدون فاصله باشد")
         ssh_port = int(cfg.get("port") or 22)
         if not (1 <= ssh_port <= 65535):

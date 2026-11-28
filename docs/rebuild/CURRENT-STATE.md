@@ -244,3 +244,6 @@ Phase 07 is submitted for final independent review; the implementing agent does 
 ## Phase 07 two-finding closure (append-only)
 - Rubric adversarial tests now assert exact validation boundaries with otherwise-valid data; stage claim is atomically guarded across processes through durable RUNNING registration; real process-kill claim recovery proven.
 - Tests: gate 14/14, full core 745/745. Live model/CI/browser NOT TESTED.
+## Phase 08 (append-only superseding record)
+- Phase 07 ACCEPTED at `27a3395cd7ef3c84ab3ffc3ed238b5a08811c584`; Phase 08 ACTIVE on `rebuild/phase-08-quality-security`; Phase 09 NOT AUTHORIZED.
+- 13 Phase 08 adversarial tests; full core suite 758/758 PASS; JS suites PASS; py_compile and git diff --check clean. Live provider/CI/browser NOT TESTED.

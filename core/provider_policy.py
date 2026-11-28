@@ -351,7 +351,11 @@ def decide(project: str, provider_id: str, model_id: str,
 def _issue_token(approval_id: str, provider: str, model: str,
                  request_hash: str, cost: float) -> str:
     token = secrets.token_urlsafe(24)
+    now = time.time()
     with _token_lock:
+        for stale in [k for k, v in _tokens.items()
+                      if v.get("expires_at", 0) <= now]:
+            _tokens.pop(stale, None)
         _tokens[token] = {"approval_id": str(approval_id or ""),
                           "request_hash": str(request_hash),
                           "provider": str(provider), "model": str(model),

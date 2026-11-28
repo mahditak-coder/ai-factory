@@ -92,14 +92,17 @@ def _safe_shell(command: str, root: Path) -> bool:
     if m:
         code = m.group(2).lower()
         if _re.search(r"(open\(|write|rmtree|remove\(|unlink|system\(|subprocess|"
-                      r"curl|wget|socket|eval\(|exec\(|__import__\()", code):
+                      r"curl|wget|socket|eval\(|exec\(|__import__\(|getattr|"
+                      r"setattr|__dict__|__builtins__|vars\(|compile\(|importlib)",
+                      code):
             return False
         cmd = cmd[:m.start()] + "python -c SAFE " + cmd[m.end():]
     nm = _re.search(r"node\s+-e\s+([\"'])(.*?)\1", cmd)
     if nm:
         code = nm.group(2).lower()
         if _re.search(r"(write|unlink|rmdir|child_process|exec\(|spawn\(|"
-                      r"curl|http\.request|fetch\()", code):
+                      r"curl|http\.request|fetch\(|require|eval\(|Function\(|"
+                      r"process\.mainModule)", code):
             return False
         cmd = cmd[:nm.start()] + "node -e SAFE " + cmd[nm.end():]
     # stderr→stdout and /dev/null are harmless; file redirection is not.
@@ -123,7 +126,7 @@ def _safe_shell(command: str, root: Path) -> bool:
     deny = _re.compile(r"(?i)^(rm|rmdir|mv|cp|curl|wget|sudo|chmod|chown|"
                        r"kill|pkill|shutdown|reboot|format|mkfs|dd)$")
     git_safe = {"status", "log", "diff", "rev-parse", "remote", "branch", "show"}
-    npm_safe = {"test", "run"}
+    npm_safe = {"test"}
     segments, current = [], []
     for tok in tokens:
         tok = tok.strip("(){}")         # shell grouping, not substitution
@@ -151,10 +154,12 @@ def _safe_shell(command: str, root: Path) -> bool:
         # would execute arbitrary code, so it stays forbidden.
         if verb == "php" and (len(seg) < 2 or seg[1] != "-l"):
             return False
+        dangerous_flags = {"-delete", "-exec", "-execdir", "-ok", "-f",
+                           "-i", "-in-place", "--in-place", "-e", "--exec",
+                           "--eval", "-c", "--command", "-r", "-R",
+                           "--recursive", "--force"}
         for tok in seg[1:]:
-            if deny.match(tok) or (tok in ("-e", "--exec", "--eval", "-c") and
-                                   verb in ("python", "python3") and
-                                   "SAFE" not in seg):
+            if deny.match(tok) or tok.lower() in dangerous_flags:
                 return False
             if tok.startswith("-"):
                 continue

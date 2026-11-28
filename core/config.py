@@ -54,7 +54,7 @@ MODELS_CONFIG = PROVIDERS_DIR / "models.json"
 # Security limits
 MAX_BODY_BYTES = 2 * 1024 * 1024        # 2 MB max request body
 MAX_PROJECT_NAME_LEN = 64
-PROJECT_NAME_RE = r"^[A-Za-z0-9_\-\u0600-\u06FF ]{1,64}$"
+PROJECT_NAME_RE = r"^[A-Za-z0-9_\-\u0600-\u06FF ]{1,64}\Z"
 
 # Allowed text file extensions for reading/writing via the panel
 TEXT_EXTENSIONS = {

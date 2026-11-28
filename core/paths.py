@@ -9,7 +9,7 @@ _Name = re.compile(config.PROJECT_NAME_RE)
 
 
 def project_name_valid(project: str) -> bool:
-    return bool(_Name.match(project or ""))
+    return bool(_Name.fullmatch(project or ""))
 
 
 def resolve_safe(base: Path, rel: str) -> Path:
