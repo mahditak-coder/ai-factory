@@ -39,3 +39,6 @@ Phase 07 final closure committed; full core suite 731/731 PASS. One residual NOT
 
 ## Current pointer (append-only, final gate)
 Phase 07 final gate executed; full core 742/742 PASS including real process-kill/restart and cross-process tests. Phase 07 awaits independent review; Phase 08 NOT authorized.
+
+## Current pointer (append-only, two-finding closure)
+Phase 07 two findings closed; full core 745/745 PASS. Phase 07 awaits independent review; Phase 08 NOT authorized.

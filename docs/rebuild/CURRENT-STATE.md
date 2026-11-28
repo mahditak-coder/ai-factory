@@ -241,3 +241,6 @@ Phase 07 is submitted for final independent review; the implementing agent does 
 ## Phase 07 final acceptance gate (append-only)
 - Rubric completeness, real process-kill/restart recovery, cross-process workflow locking and artifact/sidecar/ledger atomicity fixed and proven with real subprocess tests.
 - Tests: gate 11/11, Phase 07 74/74, full core 742/742. Live model/CI/browser NOT TESTED.
+## Phase 07 two-finding closure (append-only)
+- Rubric adversarial tests now assert exact validation boundaries with otherwise-valid data; stage claim is atomically guarded across processes through durable RUNNING registration; real process-kill claim recovery proven.
+- Tests: gate 14/14, full core 745/745. Live model/CI/browser NOT TESTED.

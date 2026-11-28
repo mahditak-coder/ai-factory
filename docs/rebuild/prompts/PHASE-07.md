@@ -97,3 +97,6 @@ Re-audit defects fixed; 74 Phase 07 tests and 731 core tests PASS. Live model/CI
 
 ## Final gate record (append-only)
 Rubric completeness, real crash recovery, cross-process locking and atomic persistence proven with real subprocess tests; 742 core tests PASS. Phase 07 submitted for independent review; Phase 08 NOT started.
+
+## Two-finding closure record (append-only)
+Rubric test boundaries and atomic cross-process claim fixed and proven; 745 core tests PASS. Phase 07 submitted for independent review; Phase 08 NOT started.

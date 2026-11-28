@@ -347,19 +347,28 @@ def run_stage(project: str, stage_id: str, token: str = "", executor=None,
                 return {"status": opstatus.BLOCKED,
                         "error": "stage-already-running"}
             _ACTIVE.add(wid)
-    rec = get(wid)
-    s = _stage(rec, stage_id)
-    def begin(r, items):
-        st = _stage(r, stage_id)
-        st["status"] = RUNNING
-        st["started_at"] = _now()
-        st["error"] = ""
-        st["run_pid"] = os.getpid()
-        st["run_token"] = str(token or secrets.token_hex(8))
-        r["status"] = RUNNING
-        _history(r, "stage-started", stage_id, st["run_token"])
-        return {"status": "ok"}
-    _mutate(wid, begin)
+        # Keep the inter-process stage lock held through the DURABLE claim:
+        # guard validation, in-memory marker and RUNNING registration are one
+        # critical section. A second process cannot slip in between them.
+        rec = get(wid)
+        s = _stage(rec, stage_id)
+        def begin(r, items):
+            st = _stage(r, stage_id)
+            st["status"] = RUNNING
+            st["started_at"] = _now()
+            st["error"] = ""
+            st["run_pid"] = os.getpid()
+            st["run_token"] = str(token or secrets.token_hex(8))
+            r["status"] = RUNNING
+            _history(r, "stage-started", stage_id, st["run_token"])
+            return {"status": "ok"}
+        claimed = _mutate(wid, begin)
+        if claimed.get("status") != "ok":
+            with _LOCK:
+                _ACTIVE.discard(wid)
+            return claimed
+        if os.environ.get("AF_WORKFLOW_CRASH_AT") == "claim":
+            os._exit(97)
     try:
         if executor is None:
             from core import workflow_executor

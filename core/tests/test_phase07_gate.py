@@ -1,5 +1,6 @@
 """Phase 07 acceptance gate — real processes, real kills, real files."""
 import json
+import multiprocessing
 import os
 import subprocess
 import sys
@@ -44,6 +45,22 @@ elif mode == "stage":
 '''
 
 
+def _claim_worker(root, project, stage, token, barrier, queue):
+    """Forked worker: patch to the shared root, then contend at the barrier."""
+    import core.config as cfg
+    cfg.PROJECT_ROOT = Path(root)
+    cfg.PROJECTS_DIR = Path(root) / "projects"
+    workflow._STORE = Path(root) / "data" / "workflow_state.json"
+    from core import critique as c
+    c._LEDGER = Path(root) / "data" / "decision_ledger.json"
+    c._FLAGS = Path(root) / "data" / "critic_flags.json"
+    barrier.wait(timeout=20)
+    result = workflow.run_stage(project, stage, token, lambda p, s, g: {
+        "status": "PASS", "artifacts": [
+            {"path": REL, "sha256": workflow.sha256_file(REL, p)}]})
+    queue.put(result)
+
+
 class GateTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
@@ -71,6 +88,18 @@ class GateTest(unittest.TestCase):
                 {"path": REL, "sha256": workflow.sha256_file(REL, p)}]})
         (self.root / "child.py").write_text(CHILD, encoding="utf-8")
 
+    def _reset_stage(self):
+        with workflow._LOCK, workflow._store_lock():
+            items = workflow._load()
+            rec = next(iter(items.values()))
+            rec["status"] = "RUNNING"
+            st = rec["stages"][0]
+            st["status"] = "PENDING"
+            st["run_pid"] = None
+            st["run_token"] = ""
+            st["execution_tokens"] = []
+            workflow._save(items)
+
     def _weaken(self):
         (self.root / "projects" / PROJECT / REL).write_text("", encoding="utf-8")
         sha = workflow.sha256_file(REL, PROJECT)
@@ -92,18 +121,22 @@ class GateTest(unittest.TestCase):
         return p
 
     # --------------------------------------------------------- rubric gates
-    def _rubric_base(self):
-        info = critique._stage_artifact(PROJECT, STAGE)
+    def _rubric_base(self, info=None):
+        info = info or critique._stage_artifact(PROJECT, STAGE)
+        criteria = info["stage"].get("acceptance_criteria") or [
+            "artifact-exists", "sha256-verified", "non-empty",
+            "meaningful-content", "has-sections"]
+        n = len(criteria)
         return {"schema": critique.RUBRIC_SCHEMA,
-                "criteria": [{"id": c, "criterion": c, "weight": 0.2,
-                              "score": 5, "explanation": "ok",
-                              "evidence": [info["path"]],
-                              "status": "VERIFIED"} for c in
-                             (info["stage"].get("acceptance_criteria") or
-                              ["artifact-exists", "sha256-verified",
-                               "non-empty", "meaningful-content",
-                               "has-sections"])],
-                "alternatives": [], "uncertainty": []}
+                "criteria": [{"id": c, "criterion": c,
+                              "weight": round(1.0 / n, 6), "score": 5,
+                              "explanation": "ok", "evidence": [info["path"]],
+                              "status": "VERIFIED"} for c in criteria],
+                "alternatives": [{"id": "accept-current", "score": 5,
+                                  "benefits": "all criteria verified",
+                                  "tradeoffs": "structural only",
+                                  "rejected": False}],
+                "uncertainty": []}
 
     def _review(self):
         info = critique._stage_artifact(PROJECT, STAGE)
@@ -116,62 +149,57 @@ class GateTest(unittest.TestCase):
                                           "has-sections"]),
                                      artifact_version=info["version_no"])
 
-    def test_01_partial_criteria_rejected(self):
+    def assert_rejected(self, rubric, expected):
         rv = self._review()
-        rubric = {"schema": critique.RUBRIC_SCHEMA,
-                  "criteria": [{"id": "non-empty", "criterion": "non-empty",
-                                "weight": 1.0, "score": 5,
-                                "explanation": "ok", "evidence": [REL],
-                                "status": "VERIFIED"}],
-                  "alternatives": [], "uncertainty": []}
-        with self.assertRaises(critique.CritiqueError):
-            critique.record_verdict(rv["id"],
-                                    rv["critic_run_token"],
+        with self.assertRaises(critique.CritiqueError) as ctx:
+            critique.record_verdict(rv["id"], rv["critic_run_token"],
                                     [], rubric)
+        self.assertIn(expected, str(ctx.exception),
+                      "expected boundary %r, got %r" %
+                      (expected, str(ctx.exception)))
+
+    def test_01_partial_criteria_rejected(self):
+        rubric = self._rubric_base()
+        rubric["criteria"] = rubric["criteria"][:-1]
+        self.assert_rejected(rubric,
+                             "rubric-criteria-incomplete-or-substituted")
 
     def test_02_reordered_criteria_rejected(self):
-        rv = self._review()
-        base = self._rubric_base()
-        rubric = dict(base, criteria=list(reversed(base["criteria"])))
-        rubric = dict(rubric, criteria=list(reversed(rubric["criteria"])))
-        with self.assertRaises(critique.CritiqueError):
-            critique.record_verdict(rv["id"],
-                                    rv["critic_run_token"],
-                                    [], rubric)
+        rubric = self._rubric_base()
+        rubric["criteria"] = list(reversed(rubric["criteria"]))
+        self.assertNotEqual([c["id"] for c in rubric["criteria"]],
+                            [c["id"] for c in self._rubric_base()["criteria"]])
+        self.assert_rejected(rubric,
+                             "rubric-criteria-incomplete-or-substituted")
 
     def test_03_duplicated_criteria_rejected(self):
-        rv = self._review()
-        base = self._rubric_base()
-        rubric = dict(base, criteria=base["criteria"] +
-                      [dict(base["criteria"][0])])
-        with self.assertRaises(critique.CritiqueError):
-            critique.record_verdict(rv["id"],
-                                    rv["critic_run_token"],
-                                    [], rubric)
+        rubric = self._rubric_base()
+        rubric["criteria"] = rubric["criteria"] + [dict(rubric["criteria"][0])]
+        self.assert_rejected(rubric,
+                             "rubric-criteria-incomplete-or-substituted")
 
     def test_04_substituted_criteria_rejected(self):
-        rv = self._review()
         rubric = self._rubric_base()
-        checks = list(rubric["criteria"])
-        checks[0] = dict(checks[0], id="other", criterion="other")
-        rubric = {"schema": critique.RUBRIC_SCHEMA, "criteria": checks,
-                  "alternatives": [], "uncertainty": []}
-        with self.assertRaises(critique.CritiqueError):
-            critique.record_verdict(rv["id"],
-                                    rv["critic_run_token"],
-                                    [], rubric)
+        rubric["criteria"][0] = dict(rubric["criteria"][0], id="other",
+                                     criterion="other")
+        self.assert_rejected(rubric,
+                             "rubric-criteria-incomplete-or-substituted")
 
     def test_05_fabricated_score_rejected(self):
-        rv = self._review()
         rubric = self._rubric_base()
-        checks = list(rubric["criteria"])
-        checks[0] = dict(checks[0], score=0, status="FAILED")
-        rubric = {"schema": critique.RUBRIC_SCHEMA, "criteria": checks,
-                  "alternatives": [], "uncertainty": []}
-        with self.assertRaises(critique.CritiqueError):
-            critique.record_verdict(rv["id"],
-                                    rv["critic_run_token"],
-                                    [], rubric)
+        cid = rubric["criteria"][0]["id"]
+        rubric["criteria"][0] = dict(rubric["criteria"][0], score=0,
+                                     status="FAILED")
+        self.assert_rejected(rubric, "rubric-score-mismatch:" + cid)
+
+    def test_05b_valid_rubric_accepted(self):
+        rv = self._review()
+        verdict = critique.record_verdict(rv["id"], rv["critic_run_token"],
+                                          [], self._rubric_base())
+        self.assertEqual(verdict["decision"], "pass")
+        self.assertEqual(len(verdict["checks"]), 5)
+        self.assertTrue(all(c["score"] == 5 for c in verdict["checks"]))
+
 
     # ---------------------------------------------------- real process kills
     def test_06_kill_at_artifact_create_then_restart_recovers(self):
@@ -258,6 +286,44 @@ class GateTest(unittest.TestCase):
         final_sha = versions[-1]["artifacts"][0]["sha256"]
         self.assertEqual(passing[0].get("reviewed_sha256"), final_sha)
         self.assertEqual(len(critique.entries(PROJECT, "revision")), 1)
+    def test_12_deterministic_claim_race(self):
+        self._reset_stage()
+        barrier = multiprocessing.Barrier(2)
+        queue = multiprocessing.Queue()
+        procs = [multiprocessing.Process(
+            target=_claim_worker,
+            args=(str(self.root), PROJECT, STAGE, "race-%d" % i,
+                  barrier, queue)) for i in range(2)]
+        for p in procs:
+            p.start()
+        results = [queue.get(timeout=40) for _ in procs]
+        for p in procs:
+            p.join(timeout=40)
+        wins = [r for r in results if r.get("ok")]
+        self.assertEqual(len(wins), 1, results)
+        self.assertTrue(any(r.get("status") == "BLOCKED" for r in results))
+        versions = workflow.by_project(PROJECT)["stages"][0]["versions"]
+        self.assertEqual(len(versions), 2)  # initial + exactly one new
+
+    def test_13_claim_crash_then_recovery(self):
+        self._reset_stage()
+        env = dict(self.env, AF_WORKFLOW_CRASH_AT="claim")
+        script = self.root / "child.py"
+        script.write_text(CHILD, encoding="utf-8")
+        child = subprocess.run([sys.executable, str(script), PROJECT, STAGE,
+                                "stage"], env=env, capture_output=True,
+                               text=True, timeout=60)
+        self.assertEqual(child.returncode, 97, child.stderr[:300])
+        recovered = workflow.recover_stale(PROJECT)
+        self.assertIn(STAGE, recovered)
+        snap = workflow.by_project(PROJECT)
+        self.assertEqual(snap["stages"][0]["status"], workflow.REVISION)
+        self.assertTrue(any(h["action"] == "stale-run-recovered"
+                            for h in snap["history"]))
+        out = workflow.run_stage(PROJECT, STAGE, "retry", lambda p, s, g: {
+            "status": "PASS", "artifacts": [
+                {"path": REL, "sha256": workflow.sha256_file(REL, p)}]})
+        self.assertEqual(out.get("status"), "PASS", out)
 
 
 if __name__ == "__main__":

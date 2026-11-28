@@ -231,3 +231,21 @@ Tests: gate suite 11/11 (real subprocesses and real process exits); Phase 07
 NOT TESTED: live semantic Critic/model turn (structural review only, semantic
 quality NOT VERIFIED), different-model independence, CI, real browser E2E,
 external integrations. No external blocker for the in-repository work.
+
+## TWO-FINDING CLOSURE — rubric test boundaries and atomic stage claim
+
+Continues from `f232eba31057c4679328450a6d11fd7e579e0066`.
+
+- Rubric tests now supply otherwise-valid rubrics (valid alternatives, weights,
+  scores, evidence) so each adversarial case reaches the intended validation
+  boundary; reordered criteria are reversed exactly once; every case asserts
+  the EXACT rejection reason; a positive control proves a complete valid
+  rubric is accepted.
+- `run_stage()` holds the inter-process stage lock continuously through guard
+  validation, in-memory claim and durable RUNNING registration; a second
+  process cannot slip into the former gap. Added a deterministic Barrier
+  multiprocessing race (one winner, one BLOCKED) and a real process kill at
+  claim registration with `recover_stale` and retry verification.
+
+Tests: gate suite 14/14; full core **745/745 PASS** (81.931s); JS 5/5;
+`py_compile` and `git diff --check` clean. Live model, CI and browser NOT TESTED.
