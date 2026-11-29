@@ -127,7 +127,10 @@ class FinalTest(unittest.TestCase):
 
     def _workflow(self, rid=""):
         goal = str((ri.get(rid) or {}).get("goal") or "") if rid else ""
+        plan_hash = str(((ri.get(rid) or {}).get("plan") or {}).get("hash")
+                        or "") if rid else ""
         return wf.create(PROJECT, "webapp", goal, request_id=rid,
+                         plan_hash=plan_hash,
                          dag=[{"id": "s01", "role": "developer",
                                "title": "produce", "kind": "code",
                                "deps": [], "tool": "text"}])

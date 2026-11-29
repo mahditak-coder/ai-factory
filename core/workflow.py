@@ -335,28 +335,66 @@ def guard(project: str, stage_id: str, token: str = "") -> dict:
     return {"status": "ok", "ok": True, "wid": rec["id"]}
 
 
+def _verify_plan_binding(project: str, wid: str, goal: str,
+                         request_id: str, session_id: str) -> dict:
+    """Independently load canonical workflow + request and demand exact equality.
+
+    No caller-supplied plan/version is trusted. Any stale, altered, missing or
+    mismatched binding fails closed BEFORE authorization is consumed.
+    """
+    from core import panelauth, request_intelligence as ri
+
+    wf = get(wid)
+    if wf is None or wf.get("project") != project:
+        return {"ok": False, "reason": "workflow-project-mismatch"}
+    bound = str(request_id or wf.get("request_id") or "")
+    if not bound:
+        return {"ok": True, "legacy": True}
+    if str(wf.get("request_id") or "") != bound:
+        return {"ok": False, "reason": "workflow-request-binding-mismatch"}
+    rec = ri.get(bound)
+    if rec is None:
+        return {"ok": False, "reason": "canonical-request-not-found"}
+    if str(rec.get("project") or "") != project:
+        return {"ok": False, "reason": "request-project-mismatch"}
+    if str(wf.get("goal") or "") != str(rec.get("goal") or ""):
+        return {"ok": False, "reason": "workflow-goal-mismatch"}
+    if str(goal or "") not in ("", str(rec.get("goal") or "")):
+        return {"ok": False, "reason": "supplied-goal-mismatch"}
+    plan = rec.get("plan") or {}
+    stored_hash = str(wf.get("plan_hash") or "")
+    current_hash = str(plan.get("hash") or "")
+    if not stored_hash or not current_hash or stored_hash != current_hash:
+        return {"ok": False, "reason": "plan-hash-mismatch"}
+    execution = rec.get("execution") or {}
+    if execution.get("plan_hash") not in (None, "", current_hash) or \
+            execution.get("project") not in (None, "", project) or \
+            execution.get("bound_session") not in (None, "", session_id):
+        return {"ok": False, "reason": "authorization-binding-mismatch"}
+    principal = panelauth.principal_for_session(session_id) if session_id else ""
+    return {"ok": True, "legacy": False, "request": rec,
+            "plan": plan, "goal": str(rec.get("goal") or ""),
+            "actor": principal}
+
+
 def _consume_workflow_authorization(project: str, wid: str, goal: str,
                                     request_id: str = "",
                                     session_id: str = "") -> dict | None:
-    """Consume the canonical one-shot capability BEFORE any stage side effect.
+    """Verify exact bindings, then atomically consume the one-shot capability.
 
-    Workflows with no request-intelligence binding keep their existing gates
-    (legacy, unchanged). A bound workflow MUST consume a valid, unexpired,
-    un-replayed authorization for this exact project/goal/plan/session.
+    Unbound/legacy workflows keep their existing gates (returns None here).
     """
-    from core import panelauth, request_intelligence as ri
-    rec = get(wid)
-    bound = str(request_id or (rec or {}).get("request_id") or "")
-    if not bound:
+    from core import request_intelligence as ri
+    check = _verify_plan_binding(project, wid, goal, request_id, session_id)
+    if not check["ok"]:
+        return {"allowed": False, "reason": check["reason"]}
+    if check.get("legacy"):
         return None
-    rrec = ri.get(bound)
-    if rrec is None:
-        return {"allowed": False, "reason": "workflow-request-not-found"}
-    actor = panelauth.principal_for_session(session_id) if session_id else ""
-    return ri.consume_execution(bound, project=project,
-                                goal=goal or str((rec or {}).get("goal") or ""),
-                                plan=rrec.get("plan"), session_id=session_id,
-                                actor=actor)
+    return ri.consume_execution(
+        check["request"]["request_id"], project=project,
+        goal=check["goal"], plan=check["plan"], session_id=session_id,
+        actor=check.get("actor", ""))
+
 
 
 def run_stage(project: str, stage_id: str, token: str = "", executor=None,

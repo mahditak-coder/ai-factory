@@ -275,13 +275,43 @@ def evaluate(project: str, engine: str, do_build: bool = True) -> dict:
     return report
 
 
-def canonical_release_evidence(project: str) -> dict:
-    """Load and RE-VERIFY only evidence actually written by evaluate().
+def record_artifact_digest(project: str, rel: str,
+                           evidence: dict | None = None) -> dict:
+    """Bind a REAL artifact hash into the governed evidence file.
 
-    A caller-supplied ``{"decision": "RELEASE", "quality_score": 90}`` dict has
-    no governed tool receipts, source digests or real findings and is rejected.
+    Additive helper for Phase 10: evaluate() digests only fixed source files;
+    a generated project artifact must be recorded explicitly and verified on
+    every canonical read. No verdict or score is changed here.
     """
-    from core import paths
+    from core import paths, production_assets
+    base = paths.project_dir(project)
+    path = paths.resolve_safe(base, str(rel))
+    if not path.is_file():
+        raise ValueError("canonical-quality-artifact-missing")
+    target = base / "quality" / "release-evidence.json"
+    data = dict(evidence or canonical_release_evidence(project)["evidence"])
+    digests = dict(data.get("verified_artifacts") or {})
+    digests[str(rel)] = {"size": path.stat().st_size,
+                         "sha256": production_assets.sha256_file(path)}
+    data["verified_artifacts"] = digests
+    tmp = target.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1),
+                   encoding="utf-8")
+    tmp.replace(target)
+    return data
+
+
+def canonical_release_evidence(project: str, artifact_path: str = "") -> dict:
+    """Re-read, re-derive and validate ONLY genuine governed quality evidence.
+
+    Caller-supplied decision/score objects are never trusted. The verdict is
+    recomputed from canonical findings; project identity, artifact hash, source
+    digests, report/evidence consistency and required tool receipts are checked
+    against the real filesystem before a manifest may use the result.
+    """
+    import hashlib
+    from core import paths, production_assets
+
     base = paths.project_dir(project)
     report_path = base / "quality" / "quality-report.json"
     evidence_path = base / "quality" / "release-evidence.json"
@@ -292,24 +322,61 @@ def canonical_release_evidence(project: str) -> dict:
         evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise ValueError("canonical-quality-evidence-unreadable") from exc
+    if report.get("schema") != "afnext-p5-quality-1.0" or \
+            evidence.get("schema") != "afnext-p5-release-evidence-1.0":
+        raise ValueError("canonical-quality-evidence-schema")
+    if (evidence.get("project") != project or report.get("project") != project):
+        raise ValueError("canonical-quality-evidence-project")
     coverage = report.get("coverage") or {}
-    tool_calls = coverage.get("tool_calls") or {}
-    if (not isinstance(report.get("findings"), list) or not report.get("at")
-            or not isinstance(tool_calls.get("reads"), list)
-            or not tool_calls.get("inspect") or not tool_calls.get("tests")
-            or not tool_calls.get("security")
-            or evidence.get("schema") != "afnext-p5-release-evidence-1.0"):
+    calls = coverage.get("tool_calls") or {}
+    required = ("inspect", "tests", "security", "screenshot")
+    if not isinstance(calls.get("reads"), list) or \
+            any(not calls.get(name) for name in required):
+        raise ValueError("canonical-quality-evidence-receipts")
+    if not isinstance(report.get("findings"), list) or not report.get("at"):
         raise ValueError("canonical-quality-evidence-incomplete")
-    if (evidence.get("decision") != report.get("decision") or
-            evidence.get("at") != report.get("at") or
-            evidence.get("project") != project):
-        raise ValueError("canonical-quality-evidence-mismatch")
+
+    # Recompute the verdict from canonical findings; never trust stored labels.
     decision, reasons = decide(report.get("findings") or [])
     if report.get("decision") != decision:
         raise ValueError("canonical-quality-decision-mismatch")
+    if (evidence.get("decision") != decision or evidence.get("at") !=
+            report.get("at") or evidence.get("reasons") !=
+            report.get("reasons")):
+        raise ValueError("canonical-quality-evidence-mismatch")
+
+    # Source digests must match real bytes.
+    digests = evidence.get("source_digests") or {}
+    if not isinstance(digests, dict):
+        raise ValueError("canonical-quality-digests-invalid")
+    for rel, meta in digests.items():
+        path = paths.resolve_safe(base, str(rel))
+        if not path.is_file() or \
+                production_assets.sha256_file(path) != str(
+                    (meta or {}).get("sha256") or "") or \
+                path.stat().st_size != int((meta or {}).get("size") or -1):
+            raise ValueError("canonical-quality-source-digest:" + str(rel))
+
+    artifact_hash = ""
+    if artifact_path:
+        art = paths.resolve_safe(base, str(artifact_path))
+        if not art.is_file():
+            raise ValueError("canonical-quality-artifact-missing")
+        artifact_hash = production_assets.sha256_file(art)
+        bound = (evidence.get("verified_artifacts") or {}).get(str(artifact_path))
+        if not isinstance(bound, dict) or \
+                str(bound.get("sha256") or "") != artifact_hash or \
+                int(bound.get("size") or -1) != art.stat().st_size:
+            raise ValueError("canonical-quality-artifact-mismatch")
+        for finding in report["findings"]:
+            ev = ((finding or {}).get("evidence") or {})
+            if str(ev.get("path") or "") == str(artifact_path) and \
+                    ev.get("sha256") and ev.get("sha256") != artifact_hash:
+                raise ValueError("canonical-quality-artifact-mismatch")
     return {"report": report, "evidence": evidence,
             "decision": {"decision": decision, "reasons": reasons},
-            "evidence_path": "quality/release-evidence.json"}
+            "evidence_path": "quality/release-evidence.json",
+            "artifact_sha256": artifact_hash}
 
 
 

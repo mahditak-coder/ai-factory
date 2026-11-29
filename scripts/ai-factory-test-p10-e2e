@@ -151,7 +151,8 @@ def main() -> int:
         # real tool receipts. canonical_release_evidence() re-reads and
         # re-derives the verdict; a HOLD/BLOCK here is honest, never promoted.
         qreport = qg.evaluate(PROJECT, "", do_build=False)
-        canonical = qg.canonical_release_evidence(PROJECT)
+        qg.record_artifact_digest(PROJECT, ART)
+        canonical = qg.canonical_release_evidence(PROJECT, ART)
         verdict = canonical["decision"]["decision"]
         results.append(record("canonical-quality-evidence",
                               canonical["report"]["decision"] == verdict,
