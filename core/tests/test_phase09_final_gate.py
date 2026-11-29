@@ -17,7 +17,7 @@ import core.panelauth as panelauth
 import core.quality_gate as qg
 from core import release_center, release_governance as gov
 from core import release_manifest as rm
-from core.tests import trusted_session
+from core.tests import install_quality_fixture, trusted_session
 from core.tests.test_phase09_release_governance import (
     PROJECT, ART, EV, _barrier_dir, _child_session, _repoint,
     _signal_barrier, _wait_barrier)
@@ -61,6 +61,7 @@ class FinalGateTest(unittest.TestCase):
         self.artifact.write_text("first\n", encoding="utf-8")
         self.evidence = d / EV
         self.evidence.write_text("evidence-one\n", encoding="utf-8")
+        install_quality_fixture(self.project if hasattr(self, "project") else PROJECT, ART)
         self.key, self.pub = self.root / "key.pem", self.root / "pub.pem"
         subprocess.run(["openssl", "genpkey", "-algorithm", "RSA",
                         "-pkeyopt", "rsa_keygen_bits:2048", "-out",
@@ -83,8 +84,8 @@ class FinalGateTest(unittest.TestCase):
                 "provenance": {"tool": "test"}, "evidence_path": EV}
 
     def _signed(self):
-        m = rm.build_manifest(PROJECT, ART, self._report(), qg.RELEASE,
-                              "local")
+        install_quality_fixture(PROJECT, ART)
+        m = rm.build_release_manifest(PROJECT, ART, "local")
         token = gov.request_release_approval(
             PROJECT, m["release_id"], m["artifact_sha256"], ["local"],
             self.session, version=m["version"], decision=qg.RELEASE,

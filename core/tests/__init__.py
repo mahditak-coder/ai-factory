@@ -54,3 +54,47 @@ def specialist_run_token(project: str, role: str) -> str:
     if key not in _RUN_TOKENS:
         _RUN_TOKENS[key] = se.start_run(project, role)["token"]
     return _RUN_TOKENS[key]
+
+
+def install_quality_fixture(project: str, artifact_rel: str,
+                            decision: str = "RELEASE") -> dict:
+    """Test-only canonical evidence fixture for accepted-phase regression tests.
+
+    It is NOT production evidence and is never used by release code. It writes
+    a canonical-shaped report/evidence pair with real tool receipt IDs so the
+    strict boundary can be exercised by earlier-phase tests.
+    """
+    import hashlib
+    import json
+    import time
+    from pathlib import Path
+    import core.config as config
+
+    base = Path(config.PROJECTS_DIR) / project
+    qdir = base / "quality"
+    qdir.mkdir(parents=True, exist_ok=True)
+    art = base / artifact_rel
+    at = time.strftime("%Y-%m-%dT%H:%M:%S")
+    stamp = hashlib.sha256((project + artifact_rel + at).encode()).hexdigest()[:12]
+    receipts = {k: "fixture-" + stamp for k in
+                ("inspect", "tests", "security", "screenshot")}
+    report = {
+        "schema": "afnext-p5-quality-1.0", "project": project,
+        "engine": "", "at": at, "dimensions": {}, "findings": [],
+        "quality_score": 90.0, "decision": decision, "reasons": ["test fixture"],
+        "coverage": {"tool_calls": dict(receipts, reads=[])},
+        "build": {"status": "SKIP", "ok": False, "error": "fixture",
+                  "evidence": {}, "artifacts": {}}}
+    evidence = {
+        "schema": "afnext-p5-release-evidence-1.0", "project": project,
+        "engine": "", "at": at, "decision": decision,
+        "reasons": ["test fixture"], "quality_score": 90.0,
+        "source_digests": {}, "artifacts": {},
+        "verified_artifacts": {
+            artifact_rel: {"size": art.stat().st_size,
+                           "sha256": hashlib.sha256(art.read_bytes()).hexdigest()}}}
+    (qdir / "quality-report.json").write_text(
+        json.dumps(report, ensure_ascii=False), encoding="utf-8")
+    (qdir / "release-evidence.json").write_text(
+        json.dumps(evidence, ensure_ascii=False), encoding="utf-8")
+    return evidence

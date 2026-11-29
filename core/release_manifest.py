@@ -414,7 +414,8 @@ def build_manifest(project: str, artifact_path: str,
                           if isinstance(f, dict) and
                           f.get("severity") == qg.HIGH and
                           f.get("status", qg.FAIL) != qg.SKIPPED],
-        "evidence": evidence, "approval_id": str(approval_id or ""),
+        "evidence": evidence, "canonical_evidence": False,
+        "approval_id": str(approval_id or ""),
         "channel": str(channel),
         "signature": {"algorithm": "", "key_id": "", "signature": "",
                       "verified": False},
@@ -452,9 +453,12 @@ def build_release_manifest(project: str, artifact_path: str, channel: str,
         raise ReleaseError("canonical-quality-not-release:" +
                            canonical["decision"]["decision"])
     evidence = canonical["evidence"]
-    return build_manifest(project, artifact_path, evidence, qg.RELEASE,
-                          channel, approval_id=approval_id,
-                          release_id=release_id)
+    manifest = build_manifest(project, artifact_path, evidence, qg.RELEASE,
+                              channel, approval_id=approval_id,
+                              release_id=release_id)
+    manifest["canonical_evidence"] = True
+    manifest["manifest_sha256"] = _decision_fingerprint(_body(manifest))
+    return manifest
 
 
 def _evidence_ok(project: str, manifest: dict) -> bool:
@@ -626,6 +630,29 @@ def _approval_for(manifest: dict, session_id: str, actor: str) -> dict:
     return approval
 
 
+def _require_canonical_release(manifest: dict) -> None:
+    """Re-read canonical evidence from disk at the authoritative boundary."""
+    if manifest.get("canonical_evidence") is not True:
+        raise ReleaseError("manifest-not-canonical")
+    project = str(manifest.get("project") or "")
+    art = str(manifest.get("artifact_path") or "")
+    if not art:
+        raise ReleaseError("manifest-artifact-path-required")
+    try:
+        canonical = qg.canonical_release_evidence(project, art)
+    except (ValueError, PermissionError, OSError) as exc:
+        raise ReleaseError("canonical-evidence-invalid:" + str(exc)[:120]) \
+            from exc
+    if canonical["decision"]["decision"] != qg.RELEASE:
+        raise ReleaseError("canonical-quality-not-release")
+    if canonical["artifact_sha256"] != manifest.get("artifact_sha256"):
+        raise ReleaseError("manifest-artifact-hash-mismatch")
+    ev = canonical["evidence"]
+    if ev.get("decision") != qg.RELEASE or \
+            ev.get("project") != project:
+        raise ReleaseError("manifest-evidence-mismatch")
+
+
 def sign_manifest(manifest: dict, *, key_path_env: str,
                   session_id: str, public_key_path: str = "") -> dict:
     """Detached RSA-SHA256 signature; actor + approval come from trusted state."""
@@ -636,6 +663,7 @@ def sign_manifest(manifest: dict, *, key_path_env: str,
     _approval_for(manifest, session_id, actor)
     if verify_manifest(manifest, manifest["project"])["status"] != opstatus.PASS:
         raise ReleaseError("manifest-not-verified")
+    _require_canonical_release(manifest)
     data = _signing_bytes(manifest)
     out_dir = config.PROJECTS_DIR / manifest["project"] / "quality"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -758,6 +786,7 @@ def record_release(manifest: dict, *, decision: str, session_id: str,
                              public_key_path=trusted_public_key_path())
     if verify["status"] != opstatus.PASS:
         raise ReleaseError("signed-manifest-required")
+    _require_canonical_release(snap_manifest)
     approval = _approval_for(snap_manifest, session_id, actor)
     entry = {"id": snap_manifest["release_id"], "kind": "release",
              "project": snap_manifest["project"], "version": snap_manifest["version"],

@@ -1000,6 +1000,17 @@ def consume_execution(request_id: str, project: str, goal: str,
         if not result["allowed"]:
             result["request_id"] = request_id
             return result
+        # Recompute from ACTUAL content inside the SAME atomic section, after
+        # status/authorization checks preserve canonical reason semantics.
+        # Stored hash strings are never an authorization basis by themselves.
+        if request_hash(rec) != str(rec.get("request_hash") or "") or \
+                plan_hash(rec.get("plan") or {}) != str(
+                    (rec.get("plan") or {}).get("hash") or ""):
+            return {"allowed": False, "reason": "canonical-content-tampered",
+                    "request_id": request_id}
+        if plan is None or plan != rec.get("plan"):
+            return {"allowed": False, "reason": "supplied-plan-mismatch",
+                    "request_id": request_id}
         ex = rec["execution"]
         ex["state"] = "CONSUMED"
         ex["authorized"] = False

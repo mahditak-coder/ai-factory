@@ -12,6 +12,7 @@ import core.config as config
 import core.factory as factory
 import core.paths as paths
 from core import release_manifest as rm
+from core.tests import install_quality_fixture
 from core.tests.test_phase09_final_gate import FinalGateTest
 from core.tests.test_phase09_release_governance import (
     PROJECT, ART, EV, _barrier_dir, _child_session, _repoint, _wait_barrier)
@@ -60,8 +61,8 @@ class ChronologyLockTest(FinalGateTest):
     def _make_release(self, project, channel, rid):
         from unittest import mock
         from core import release_governance as gov
-        m = rm.build_manifest(project, ART, self._report(), "RELEASE",
-                              channel, release_id=rid)
+        install_quality_fixture(project, ART)
+        m = rm.build_release_manifest(project, ART, channel, release_id=rid)
         token = gov.request_release_approval(
             project, rid, m["artifact_sha256"], [channel], self.session,
             version=m["version"], decision="RELEASE", channel=channel,

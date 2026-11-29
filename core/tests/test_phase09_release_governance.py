@@ -17,7 +17,7 @@ import core.panelauth as panelauth
 import core.quality_gate as qg
 from core import release_governance as gov
 from core import release_manifest as rm
-from core.tests import trusted_session
+from core.tests import install_quality_fixture, trusted_session
 
 PROJECT = "p09"
 ART = "spec/deliverable.txt"
@@ -254,6 +254,9 @@ class ReleaseGovernanceTest(unittest.TestCase):
         return token
 
     def _manifest(self, decision=qg.RELEASE):
+        if decision == qg.RELEASE:
+            install_quality_fixture(PROJECT, ART)
+            return rm.build_release_manifest(PROJECT, ART, "local")
         return rm.build_manifest(PROJECT, ART, self._report(decision),
                                  decision, "local")
 
@@ -897,6 +900,7 @@ rm.record_release(m, decision="RELEASE", session_id=s,
         self._record(first)
         self.artifact.write_text("second\n", encoding="utf-8")
         self._write_evidence("ev2\n")
+        install_quality_fixture(PROJECT, ART)
         second = self._signed()
         self._record(second)
         self.artifact.unlink()
