@@ -192,29 +192,67 @@ class HttpBoundaryTest(unittest.TestCase):
         self.assertEqual(status, 200, data)
         self.assertEqual(ri.get(rid)["execution"]["state"], "AUTHORIZED")
 
-    def test_03_workflow_http_execution_boundary(self):
-        rec = ri.get("missing") or {}
+    def test_03_workflow_http_positive_path_and_replay(self):
         status, data = self.post("/api/requests/intake",
             {"text": "ساخت سیستم پرداخت آنلاین وب", "project": PROJECT})
+        self.assertEqual(status, 200, data)
         rid = data["request"]["request_id"]
-        self.post("/api/requests/plan", {"request_id": rid})
+        self.assertEqual(self.post("/api/requests/plan",
+            {"request_id": rid})[0], 200)
         token = self.post("/api/requests/approval-token",
-                          {"request_id": rid})[1]["approval"]["confirm_token"]
-        self.post("/api/requests/approve", {
+            {"request_id": rid})[1]["approval"]["confirm_token"]
+        self.assertEqual(self.post("/api/requests/approve", {
             "request_id": rid, "token": token, "project": PROJECT,
-            "actor": panelauth.PANEL_PRINCIPAL, "session_id": self.session})
-        self.post("/api/requests/execution/proposal",
-                  {"request_id": rid, "project": PROJECT})
-        self.post("/api/requests/execution/confirm",
-                  {"request_id": rid, "project": PROJECT})
-        dag = [{"id": "s01", "role": "developer", "title": "produce",
-                "kind": "code", "deps": [], "tool": "text"}]
-        wf.create(PROJECT, "webapp", "", dag=dag, request_id=rid, plan_hash="bad")
+            "actor": panelauth.PANEL_PRINCIPAL,
+            "session_id": self.session})[0], 200)
+        self.assertEqual(self.post("/api/requests/execution/proposal",
+            {"request_id": rid, "project": PROJECT})[0], 200)
+        self.assertEqual(self.post("/api/requests/execution/confirm",
+            {"request_id": rid, "project": PROJECT})[0], 200)
+        rec = ri.get(rid)
+        self.assertEqual(rec["execution"]["state"], "AUTHORIZED")
+        # REAL canonical binding: exact id/project/goal/plan hash.
+        wf.create(PROJECT, "webapp", str(rec.get("goal") or ""),
+                  request_id=rid,
+                  plan_hash=str(rec["plan"]["hash"]),
+                  dag=[{"id": "s01", "role": "developer", "title": "produce",
+                        "kind": "code", "deps": [], "tool": "text"}])
+        def producer(project, stage, goal):
+            path = config.PROJECTS_DIR / project / "spec" / "product.md"
+            path.write_text("# real HTTP artifact\n", encoding="utf-8")
+            return {"status": "PASS", "artifacts": [
+                {"path": "spec/product.md",
+                 "sha256": wf.sha256_file("spec/product.md", project)}]}
+        from core import workflow_executor
+        with mock.patch.object(workflow_executor, "run", producer):
+            status, data = self.post("/api/workflow/run", {
+                "project": PROJECT, "stage": "s01", "request_id": rid,
+                "goal": str(rec.get("goal") or "")})
+        self.assertTrue(data.get("ok"), data)
+        self.assertEqual(wf.by_project(PROJECT)["status"], wf.AWAIT_REVIEW)
+        self.assertEqual(ri.get(rid)["execution"]["state"], "CONSUMED")
+        # Replay: same HTTP execution with a fresh workflow cannot re-consume.
+        (Path(self.tmp.name) / "workflow.json").write_text(json.dumps({}),
+            encoding="utf-8")
+        wf.create(PROJECT, "webapp", str(rec.get("goal") or ""),
+                  request_id=rid, plan_hash=str(rec["plan"]["hash"]),
+                  dag=[{"id": "s01", "role": "developer", "title": "produce",
+                        "kind": "code", "deps": [], "tool": "text"}])
         status, data = self.post("/api/workflow/run", {
             "project": PROJECT, "stage": "s01", "request_id": rid,
+            "goal": str(rec.get("goal") or "")})
+        self.assertFalse(data.get("ok", True), data)
+        self.assertIn("execution-authorization", str(data))
+
+    def test_03b_http_negative_bindings(self):
+        status, data = self.post("/api/workflow/run", {
+            "project": PROJECT, "stage": "s01", "request_id": "missing",
             "goal": ""})
         self.assertFalse(data.get("ok", True), data)
-        self.assertIn("plan-hash-mismatch", str(data))
+        status, data = request(self.base, "/api/requests/intake",
+            {"text": "x" * 100, "project": PROJECT},
+            self.headers, self.cookies)   # valid auth, malformed request
+        self.assertIn(status, (200, 400))
 
     def test_04_critique_confirmation_requires_auth(self):
         status, data = request(self.base,

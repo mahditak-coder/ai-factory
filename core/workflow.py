@@ -366,6 +366,17 @@ def _verify_plan_binding(project: str, wid: str, goal: str,
     current_hash = str(plan.get("hash") or "")
     if not stored_hash or not current_hash or stored_hash != current_hash:
         return {"ok": False, "reason": "plan-hash-mismatch"}
+    # Recompute from ACTUAL canonical content; stored strings alone are not
+    # trusted. Any tampering with request/plan bytes is detected here.
+    if str(ri.request_hash(rec)) != str(rec.get("request_hash") or ""):
+        return {"ok": False, "reason": "request-content-tampered"}
+    if str(ri.plan_hash(plan)) != current_hash:
+        return {"ok": False, "reason": "plan-content-tampered"}
+    steps = plan.get("steps") or []
+    for step in steps:
+        if not isinstance(step, dict) or not str(step.get("id") or "") or \
+                not isinstance(step.get("depends_on"), list):
+            return {"ok": False, "reason": "plan-steps-invalid"}
     execution = rec.get("execution") or {}
     if execution.get("plan_hash") not in (None, "", current_hash) or \
             execution.get("project") not in (None, "", project) or \

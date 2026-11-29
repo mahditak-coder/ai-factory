@@ -103,8 +103,9 @@ class AcceptanceTest(unittest.TestCase):
         result = wf.run_stage(PROJECT, "s01", "tok", self._executor(), "",
                               rec["request_id"], self.session)
         self.assertEqual(result["status"], "BLOCKED")
-        self.assertTrue("plan-hash-mismatch" in result["error"] or
-                        "execution-steps-mismatch" in result["error"])
+        self.assertTrue(any(token in result["error"] for token in (
+            "plan-hash-mismatch", "execution-steps-mismatch",
+            "plan-content-tampered")))
         self.assertEqual(ri.get(rec["request_id"])["execution"]["state"],
                          "AUTHORIZED")   # never consumed
 

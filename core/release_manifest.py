@@ -433,6 +433,29 @@ def quality_gate_result(report: dict) -> dict:
     """Use ONLY the canonical severity-first quality gate."""
     return qg.gate(report or {})
 
+def build_release_manifest(project: str, artifact_path: str, channel: str,
+                           *, approval_id: str = "",
+                           release_id: str = "") -> dict:
+    """AUTHORITATIVE release boundary — canonical evidence is mandatory.
+
+    Never accepts a caller-supplied report/score/decision. Loads and re-verifies
+    the governed on-disk evidence, recomputes the verdict, and requires a real
+    RELEASE from the canonical severity-first gate. HOLD/BLOCK never become a
+    signed manifest.
+    """
+    try:
+        canonical = qg.canonical_release_evidence(project, artifact_path)
+    except (ValueError, PermissionError, OSError) as exc:
+        raise ReleaseError("canonical-quality-evidence-invalid:" +
+                           str(exc)[:120]) from exc
+    if canonical["decision"]["decision"] != qg.RELEASE:
+        raise ReleaseError("canonical-quality-not-release:" +
+                           canonical["decision"]["decision"])
+    evidence = canonical["evidence"]
+    return build_manifest(project, artifact_path, evidence, qg.RELEASE,
+                          channel, approval_id=approval_id,
+                          release_id=release_id)
+
 
 def _evidence_ok(project: str, manifest: dict) -> bool:
     ev = manifest.get("evidence")

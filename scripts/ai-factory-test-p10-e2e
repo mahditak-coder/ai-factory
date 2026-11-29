@@ -183,8 +183,7 @@ def main() -> int:
         subprocess.run(["openssl", "pkey", "-in", str(key), "-pubout",
                         "-out", str(pub)], check=True, capture_output=True)
         os.environ[rm.PUBLIC_KEY_ENV] = str(pub)
-        manifest = rm.build_manifest(PROJECT, ART, canonical["evidence"],
-                                 qg.RELEASE, "local")
+        manifest = rm.build_release_manifest(PROJECT, ART, "local")
         token = gov.request_release_approval(
             PROJECT, manifest["release_id"], manifest["artifact_sha256"],
             ["local"], session, version=manifest["version"],
@@ -209,7 +208,11 @@ def main() -> int:
                               entry["snapshot_sha256"] ==
                               signed["artifact_sha256"], verified["status"]))
         out = {"status": "PASS" if all(results) else "FAIL",
+               "test_runner_status": "PASS" if all(results) else "FAIL",
+               "product_workflow_status": "REVIEW_REACHED",
                "quality_decision": verdict,
+               "release_eligibility": "ELIGIBLE" if can_release else "NOT_ELIGIBLE",
+               "release_verification": "PASS" if all(results) else "FAIL",
                "checks": results, "release_id": signed["release_id"],
                "artifact_sha256": signed["artifact_sha256"],
                "request_id": rec["request_id"],
