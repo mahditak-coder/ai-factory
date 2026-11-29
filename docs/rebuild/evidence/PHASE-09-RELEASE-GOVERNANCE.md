@@ -160,3 +160,44 @@ for mismatched bytes. `test_50`–`test_65` are the regression cases.
   post-final-read window is documented as a residual concern).
 
 Phase 09 still awaits independent acceptance. Phase 10 was not started.
+
+## Final rollback destination race R3 (append-only, same branch)
+
+An independent GitHub audit found that the destination could be mutated after
+the backup was persisted but before the restore. All three named seams were
+closed and re-reviewed.
+
+| Seam | Guard |
+|---|---|
+| `rollback-before-restore` | Destination re-read and hashed immediately before restore; hash must equal the durable `backup_sha256`. Mismatch persists explicit `CONFLICT` with evidence and never writes. |
+| `rollback-destination-verified` | File identity (inode, mtime_ns, size) captured around the read and re-checked after the seam; a change persists `CONFLICT` without overwriting. |
+| `rollback-final-content-check` | CONTENT re-read and re-hashed at the last moment before restore; identity and hash must still match the durable backup. Defeats same-inode/same-size/mtime-restored in-place writes. |
+
+Recovery now classifies the destination into three explicit states —
+`POST_RESTORE`, `ORIGINAL_BACKUP` and `CONFLICT` — records the classification
+and hashes in an append-only recovery entry, and NEVER overwrites an
+independently modified/unknown destination. A durable `CONFLICT` is terminal
+(`CONFLICT_CLOSED`) and can never be upgraded to PASS by a later recovery call.
+Only the NEWEST pending rollback marker is recovered; older markers are
+superseded so stale backups cannot revert newer bytes. Path containment,
+ledger locking, one-shot semantics, crash recovery and uncontended byte-exact
+success are preserved.
+
+### R3 adversarial proof
+`test_67`–`test_75` use independent processes and blocking FIFO barriers (no
+sleeps): mutation before restore, after verification, and at the final content
+check (including same-size in-place write with restored mtime), crash at
+`before-restore`, crash followed by external modification, conflict terminality,
+newest-marker selection, and uncontended success. Every mismatch yields zero
+rollback PASS records and leaves the concurrent bytes untouched.
+
+### Post-R3 verification
+- Focused Phase 09 suite: **73 / 73 PASS** (`p9r3-t7.log`).
+- Full Python suite: **840 / 840 PASS**, 0 failures/errors (`p9r3-full.log`).
+- JS: panel 6/6 PASS, workflow 5/5 PASS, node server 6/6 PASS.
+- `py_compile` exit 0; `git diff --check` clean.
+- Independent review: all reported R3 defects closed; the only residual is an
+  inherent non-exposed check-then-write micro-window inside the atomic write
+  itself, which cannot be closed by another userspace check.
+
+Phase 09 still awaits independent acceptance. Phase 10 was not started.

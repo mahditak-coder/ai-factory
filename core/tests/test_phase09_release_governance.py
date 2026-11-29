@@ -155,6 +155,15 @@ def _mutate_worker(root, barrier_dir, queue, kind):
                 snap.write_bytes(b"X" * 64)
         elif kind == "destination":
             (d / ART).write_text("MUTATED-DESTINATION\n", encoding="utf-8")
+        elif kind == "destination_same_ident":
+            # Same inode, same size, original mtime: defeats metadata checks.
+            target = d / ART
+            st = target.stat()
+            with open(target, "r+b") as fh:
+                fh.write(b"RACEDX\n")   # same length as b"second\n"
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
 
     _signal_barrier(Path(barrier_dir), mutate)
     queue.put("mutated")
@@ -1154,8 +1163,10 @@ rm.execute_rollback("p09", "local", os.environ["AF_CURRENT_ID"], s)
         self.assertEqual(len([p for p in rm._load()["pending"]
                               if p["state"] == "FAILED"]), 1)
         recovered = rm.recover_rollback(PROJECT, self.session)
-        self.assertEqual(recovered[0]["result"], "PASS")
-        self.assertEqual(self.artifact.read_text(), "second\n")
+        # Independently modified bytes are neither PASS nor overwritten.
+        self.assertEqual(recovered[0]["result"], "CONFLICT")
+        self.assertEqual(recovered[0]["destination_state"], "CONFLICT")
+        self.assertEqual(self.artifact.read_text(), "MUTATED-DESTINATION\n")
 
     def test_56_crash_after_restore_recovery_never_passes_bad_bytes(self):
         first = self._signed()
@@ -1192,9 +1203,11 @@ rm.execute_rollback("p09", "local", os.environ["AF_CURRENT_ID"], s)
         self.assertEqual(len([r for r in rm.list_rollback_records(PROJECT)
                               if r.get("result") == "PASS"]), 0)
         recovered = rm.recover_rollback(PROJECT, self.session)
-        self.assertEqual(recovered[0]["result"], "PASS")
-        self.assertEqual(self.artifact.read_text(), "second\n")
-        self.assertNotIn("BAD-BYTES", self.artifact.read_text())
+        self.assertEqual(recovered[0]["result"], "CONFLICT")
+        self.assertEqual(recovered[0]["destination_state"], "CONFLICT")
+        self.assertEqual(self.artifact.read_text(), "BAD-BYTES\n")
+        self.assertEqual([p["state"] for p in rm._load()["pending"]
+                          if p["kind"] == "rollback"], ["CONFLICT"])
 
     def test_58_snapshot_mutated_at_commit_retracts_release(self):
         m = self._signed()
@@ -1296,6 +1309,220 @@ rm.execute_rollback("p09", "local", os.environ["AF_CURRENT_ID"], s)
                             in o for o in out), out)
         self.assertEqual(len([r for r in rm.list_rollback_records(PROJECT)
                               if r.get("result") == "PASS"]), 0)
+
+    # -------------------------------------------------- R3 destination race
+    def test_67_destination_mutated_before_restore_conflict(self):
+        first = self._signed()
+        self._record(first)
+        self.artifact.write_text("second\n", encoding="utf-8")
+        self._write_evidence("ev2\n")
+        second = self._signed()
+        self._record(second)
+        out = self._race(_rollback_race_worker,
+                         (str(self.root), self.session,
+                          second["release_id"], "rollback-before-restore"),
+                         "destination", "r3-before-restore")
+        self.assertTrue(any("rollback-destination-conflict-before-restore"
+                            in o for o in out), out)
+        self.assertEqual(len([r for r in rm.list_rollback_records(PROJECT)
+                              if r.get("result") == "PASS"]), 0)
+        self.assertEqual(self.artifact.read_text(), "MUTATED-DESTINATION\n")
+        pending = [p for p in rm._load()["pending"]
+                   if p["kind"] == "rollback"]
+        self.assertEqual(pending[0]["state"], "CONFLICT")
+        evidence = pending[0]["conflict"]
+        self.assertEqual(evidence["expected_sha256"], rm._bytes_sha(
+            b"second\n"))
+        self.assertEqual(evidence["observed_sha256"], rm._bytes_sha(
+            b"MUTATED-DESTINATION\n"))
+        recovered = rm.recover_rollback(PROJECT, self.session)
+        self.assertEqual(recovered[0]["result"], "CONFLICT")
+        self.assertEqual(recovered[0]["destination_state"], "CONFLICT")
+        self.assertEqual(self.artifact.read_text(), "MUTATED-DESTINATION\n")
+
+    def _crash_rollback_child(self, crash_at, current_id):
+        script = self.root / ("rb_%s_child.py" % crash_at.replace("-", "_"))
+        script.write_text('''import os
+from pathlib import Path
+import core.config as c
+import core.panelauth as pa, time
+from core import release_manifest as rm
+root = Path(os.environ["AF_P09_ROOT"])
+c.PROJECT_ROOT = root
+c.PROJECTS_DIR = root / "projects"
+rm._STORE = root / "data" / "release_ledger.json"
+os.environ["AF_RELEASE_PUBLIC_KEY"] = str(root / "pub.pem")
+s = os.environ["AF_P09_SESSION"]
+pa._sessions[s] = {"exp": time.time()+86400, "csrf": "c",
+                   "created": time.time()}
+rm.execute_rollback("p09", "local", os.environ["AF_CURRENT_ID"], s)
+''', encoding="utf-8")
+        return subprocess.run([sys.executable, str(script)], env=dict(
+            self.env, AF_P09_ROOT=str(self.root),
+            AF_P09_SESSION=self.session, AF_CURRENT_ID=current_id,
+            AF_P09_CRASH_AT=crash_at), capture_output=True, text=True,
+            timeout=60)
+
+    def test_68_crash_before_restore_then_external_change_is_safe(self):
+        first = self._signed()
+        self._record(first)
+        self.artifact.write_text("second\n", encoding="utf-8")
+        self._write_evidence("ev2\n")
+        second = self._signed()
+        self._record(second)
+        child = self._crash_rollback_child("before-restore",
+                                          second["release_id"])
+        self.assertEqual(child.returncode, 97, child.stderr[:2000])
+        self.assertEqual(len([r for r in rm.list_rollback_records(PROJECT)
+                              if r.get("result") == "PASS"]), 0)
+        # External writer changes the destination after the crash.
+        self.artifact.write_text("THIRD-PARTY\n", encoding="utf-8")
+        recovered = rm.recover_rollback(PROJECT, self.session)
+        self.assertEqual(recovered[0]["result"], "CONFLICT")
+        self.assertEqual(recovered[0]["destination_state"], "CONFLICT")
+        self.assertEqual(self.artifact.read_text(), "THIRD-PARTY\n")
+
+    def test_69_crash_before_restore_no_external_change_recovers(self):
+        first = self._signed()
+        self._record(first)
+        self.artifact.write_text("second\n", encoding="utf-8")
+        self._write_evidence("ev2\n")
+        second = self._signed()
+        self._record(second)
+        child = self._crash_rollback_child("before-restore",
+                                          second["release_id"])
+        self.assertEqual(child.returncode, 97, child.stderr[:2000])
+        recovered = rm.recover_rollback(PROJECT, self.session)
+        self.assertEqual(recovered[0]["result"], "PASS")
+        self.assertEqual(recovered[0]["destination_state"], "ORIGINAL_BACKUP")
+        self.assertEqual(self.artifact.read_text(), "second\n")
+
+    def test_70_uncontended_rollback_success_classifies_post_restore(self):
+        first = self._signed()
+        self._record(first)
+        self.artifact.write_text("second\n", encoding="utf-8")
+        self._write_evidence("ev2\n")
+        second = self._signed()
+        self._record(second)
+        child = self._crash_rollback_child("before-rollback-record",
+                                          second["release_id"])
+        self.assertEqual(child.returncode, 97, child.stderr[:2000])
+        recovered = rm.recover_rollback(PROJECT, self.session)
+        self.assertEqual(recovered[0]["result"], "PASS")
+        self.assertEqual(recovered[0]["destination_state"], "POST_RESTORE")
+        self.assertEqual(self.artifact.read_text(), "second\n")
+
+    def test_71_uncontended_rollback_success_is_byte_exact(self):
+        first = self._signed()
+        self._record(first)
+        self.artifact.write_text("second\n", encoding="utf-8")
+        self._write_evidence("ev2\n")
+        second = self._signed()
+        self._record(second)
+        entry = rm.execute_rollback(PROJECT, "local", second["release_id"],
+                                    self.session)
+        self.assertEqual(entry["result"], "PASS")
+        self.assertEqual(entry["restored_sha256"], first["artifact_sha256"])
+        self.assertEqual(rm._sha(self.artifact), first["artifact_sha256"])
+
+    def test_72_conflict_is_terminal_and_never_upgraded(self):
+        first = self._signed()
+        self._record(first)
+        self.artifact.write_text("second\n", encoding="utf-8")
+        self._write_evidence("ev2\n")
+        second = self._signed()
+        self._record(second)
+        out = self._race(_rollback_race_worker,
+                         (str(self.root), self.session,
+                          second["release_id"], "rollback-before-restore"),
+                         "destination", "r3-conflict-terminal")
+        self.assertTrue(any("conflict-before-restore" in o for o in out), out)
+        first_recovery = rm.recover_rollback(PROJECT, self.session)
+        self.assertEqual(first_recovery[0]["result"], "CONFLICT")
+        # An independent writer later makes bytes look like the target.
+        self.artifact.write_text("real deliverable content\n", encoding="utf-8")
+        second_recovery = rm.recover_rollback(PROJECT, self.session)
+        self.assertEqual(second_recovery, [])
+        self.assertEqual(self.artifact.read_text(),
+                         "real deliverable content\n")
+        rows = [r for r in rm.list_rollback_records(PROJECT)
+                if r.get("result") == "PASS"]
+        self.assertEqual(rows, [])
+        self.assertEqual([p["state"] for p in rm._load()["pending"]
+                          if p["kind"] == "rollback"], ["CONFLICT_CLOSED"])
+
+    def test_73_only_newest_pending_marker_is_recovered(self):
+        a = self._signed()
+        self._record(a)
+        self.artifact.write_text("second\n", encoding="utf-8")
+        self._write_evidence("ev2\n")
+        b = self._signed()
+        self._record(b)
+        self.artifact.write_text("third\n", encoding="utf-8")
+        self._write_evidence("ev3\n")
+        c = self._signed()
+        self._record(c)
+        child = self._crash_rollback_child("before-rollback-record",
+                                          c["release_id"])
+        self.assertEqual(child.returncode, 97, child.stderr[:2000])
+        data = json.loads(rm._STORE.read_text())
+        for row in data["pending"]:
+            if row.get("kind") == "rollback":
+                row["expires"] = time.time() - 1
+        rm._STORE.write_text(json.dumps(data), encoding="utf-8")
+        child2 = self._crash_rollback_child("before-rollback-record",
+                                           c["release_id"])
+        self.assertEqual(child2.returncode, 97, child2.stderr[:2000])
+        recovered = rm.recover_rollback(PROJECT, self.session)
+        passes = [r for r in recovered if r["result"] == "PASS"]
+        self.assertEqual(len(passes), 1, recovered)
+        # The stale first marker must not restore its older backup ("third").
+        self.assertEqual(self.artifact.read_text(), "second\n")
+
+    def test_74_destination_mutation_after_verification_conflicts(self):
+        first = self._signed()
+        self._record(first)
+        self.artifact.write_text("second\n", encoding="utf-8")
+        self._write_evidence("ev2\n")
+        second = self._signed()
+        self._record(second)
+        out = self._race(_rollback_race_worker,
+                         (str(self.root), self.session,
+                          second["release_id"],
+                          "rollback-destination-verified"),
+                         "destination", "r3-verified-seam")
+        self.assertIn("mutated", out)
+        self.assertTrue(any("rollback-destination-conflict-before-restore"
+                            in o for o in out), out)
+        self.assertEqual(len([r for r in rm.list_rollback_records(PROJECT)
+                              if r.get("result") == "PASS"]), 0)
+        self.assertEqual(self.artifact.read_text(), "MUTATED-DESTINATION\n")
+        pending = [p for p in rm._load()["pending"]
+                   if p["kind"] == "rollback"][0]
+        self.assertEqual(pending["state"], "CONFLICT")
+        self.assertEqual(pending["conflict"]["reason"],
+                         "identity-changed-before-restore")
+
+    def test_75_same_inode_same_size_mtime_spoof_is_detected(self):
+        first = self._signed()
+        self._record(first)
+        self.artifact.write_text("second\n", encoding="utf-8")
+        self._write_evidence("ev2\n")
+        second = self._signed()
+        self._record(second)
+        out = self._race(_rollback_race_worker,
+                         (str(self.root), self.session,
+                          second["release_id"], "rollback-final-content-check"),
+                         "destination_same_ident", "r3-spoof-ident")
+        self.assertTrue(any("rollback-destination-conflict-before-restore"
+                            in o for o in out), out)
+        self.assertEqual(len([r for r in rm.list_rollback_records(PROJECT)
+                              if r.get("result") == "PASS"]), 0)
+        self.assertEqual(self.artifact.read_bytes(), b"RACEDX\n")
+        pending = [p for p in rm._load()["pending"]
+                   if p["kind"] == "rollback"][0]
+        self.assertEqual(pending["conflict"]["reason"],
+                         "content-changed-before-restore")
 
     def test_66_successful_paths_are_byte_for_byte_identical(self):
         m = self._signed()
