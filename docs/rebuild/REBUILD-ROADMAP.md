@@ -35,3 +35,6 @@ flowchart TD
 | 10 Workspace and E2E | 09 | mobile UX + full product proof | incomplete onboarding |
 
 Detailed execution missions are in `prompts/PHASE-01.md` through `prompts/PHASE-10.md`.
+
+## Status note (append-only, Phase 09)
+Phase 09 — Release & Governance — implemented on `rebuild/phase-09-release-governance` from the accepted Phase 08 commit `037c365f…`; signed manifest, honest release decision, trusted-key verification, immutable ledger and pre-execution cost limits delivered with 17 focused adversarial tests and 784/784 full-suite PASS. Phase 09 awaits independent review; Phase 10 — Workspace & E2E — is NOT authorized and was not started. Evidence: `docs/rebuild/evidence/PHASE-09-RELEASE-GOVERNANCE.md`.

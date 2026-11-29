@@ -45,3 +45,6 @@ Phase 07 two findings closed; full core 745/745 PASS. Phase 07 awaits independen
 
 ## Current pointer (append-only, Phase 08)
 Phase 08 ACTIVE on `rebuild/phase-08-quality-security`; last accepted phase 07 at `27a3395…`. Full core suite 758/758 PASS. Phase 09 NOT authorized.
+
+## Current pointer (append-only, Phase 09)
+Phase 09 implemented on `rebuild/phase-09-release-governance` from accepted Phase 08 commit `037c365f…`; last accepted phase 08. Full core suite 784/784 PASS; Phase 09 focused 17/17 PASS. Evidence: `docs/rebuild/evidence/PHASE-09-RELEASE-GOVERNANCE.md`. Phase 09 awaits independent review; Phase 10 NOT authorized. Do not start Phase 10 without explicit user authorization.
