@@ -88,6 +88,78 @@ def _rollback_worker(root, session, current_id, queue):
         queue.put("reject:" + type(exc).__name__)
 
 
+def _barrier_dir(root, stage):
+    d = Path(root) / "barriers" / stage
+    d.mkdir(parents=True, exist_ok=True)
+    for name in ("ready", "go"):
+        pipe = d / name
+        if not pipe.exists():
+            os.mkfifo(pipe)
+    return d
+
+
+def _wait_barrier(d):
+    with open(d / "ready", "wb", buffering=0) as fh:
+        fh.write(b"1")
+    with open(d / "go", "rb") as fh:
+        fh.read(1)
+
+
+def _signal_barrier(d, mutate):
+    with open(d / "ready", "rb") as fh:
+        fh.read(1)
+    mutate()
+    with open(d / "go", "wb", buffering=0) as fh:
+        fh.write(b"2")
+
+
+def _release_race_worker(root, session, hook, barrier_dir, queue):
+    _repoint(root)
+    session = _child_session(session)
+    rm._HOOKS[hook] = lambda: _wait_barrier(Path(barrier_dir))
+    try:
+        m = json.loads((Path(root) / "manifest.json").read_text())
+        rm.record_release(m, decision=qg.RELEASE, session_id=session,
+                          public_key_path=str(Path(root) / "pub.pem"))
+        queue.put("ok")
+    except Exception as exc:  # noqa: BLE001
+        queue.put("ERR:" + type(exc).__name__ + ":" + str(exc)[:140])
+
+
+def _rollback_race_worker(root, session, current_id, hook, barrier_dir, queue):
+    _repoint(root)
+    session = _child_session(session)
+    rm._HOOKS[hook] = lambda: _wait_barrier(Path(barrier_dir))
+    try:
+        rm.execute_rollback(PROJECT, "local", current_id, session)
+        queue.put("ok")
+    except Exception as exc:  # noqa: BLE001
+        queue.put("ERR:" + type(exc).__name__ + ":" + str(exc)[:140])
+
+
+def _mutate_worker(root, barrier_dir, queue, kind):
+    d = Path(root) / "projects" / PROJECT
+
+    def mutate():
+        if kind == "artifact":
+            (d / ART).write_text("MUTATED-ARTIFACT\n", encoding="utf-8")
+        elif kind == "evidence":
+            (d / EV).write_text("MUTATED-EVIDENCE\n", encoding="utf-8")
+        elif kind == "snapshot":
+            for snap in (Path(root) / "data" / "release_artifacts").glob(
+                    "*.bin"):
+                snap.write_bytes(b"MUTATED-SNAPSHOT")
+        elif kind == "evidence_snapshot":
+            for snap in (Path(root) / "data" / "release_artifacts").glob(
+                    "*.evidence"):
+                snap.write_bytes(b"X" * 64)
+        elif kind == "destination":
+            (d / ART).write_text("MUTATED-DESTINATION\n", encoding="utf-8")
+
+    _signal_barrier(Path(barrier_dir), mutate)
+    queue.put("mutated")
+
+
 class ReleaseGovernanceTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
@@ -974,6 +1046,273 @@ rm.execute_rollback("p09", "local", os.environ["AF_CURRENT_ID"], s)
         m = rm.build_manifest(PROJECT, ART, report, qg.RELEASE, "local")
         self.assertEqual(m["critical_findings"], [])
         self.assertEqual(rm.verify_manifest(m, PROJECT)["status"], "PASS")
+
+    # ------------------------------------------ R1 / R2 integrity races
+    def _race(self, op_worker, op_args, mutate_kind, stage):
+        barrier_dir = _barrier_dir(self.root, stage)
+        queue = multiprocessing.Queue()
+        p1 = multiprocessing.Process(target=op_worker,
+                                     args=op_args + (str(barrier_dir), queue))
+        p2 = multiprocessing.Process(target=_mutate_worker,
+                                     args=(str(self.root), str(barrier_dir),
+                                           queue, mutate_kind))
+        p1.start()
+        p2.start()
+        out = [queue.get(timeout=60) for _ in range(2)]
+        p1.join(timeout=60)
+        p2.join(timeout=60)
+        return out
+
+    def test_50_artifact_mutated_after_verify_before_snapshot(self):
+        m = self._signed()
+        (self.root / "manifest.json").write_text(json.dumps(m),
+                                                  encoding="utf-8")
+        out = self._race(_release_race_worker,
+                         (str(self.root), self.session,
+                          "release-lock-acquired"), "artifact",
+                         "artifact-window")
+        self.assertIn("mutated", out)
+        self.assertTrue(any("artifact-changed-in-window" in o for o in out),
+                        out)
+        self.assertEqual(rm.list_release_records(PROJECT), [])
+        self.assertEqual(len([p for p in rm._load()["pending"]
+                              if p["state"] == "FAILED"]), 1)
+
+    def test_51_evidence_mutated_in_same_window(self):
+        m = self._signed()
+        (self.root / "manifest.json").write_text(json.dumps(m),
+                                                  encoding="utf-8")
+        out = self._race(_release_race_worker,
+                         (str(self.root), self.session,
+                          "release-lock-acquired"), "evidence",
+                         "evidence-window")
+        self.assertTrue(any("evidence-changed-in-window" in o for o in out),
+                        out)
+        self.assertEqual(rm.list_release_records(PROJECT), [])
+
+    def test_52_snapshot_mutated_before_record_rejected(self):
+        m = self._signed()
+        (self.root / "manifest.json").write_text(json.dumps(m),
+                                                  encoding="utf-8")
+        out = self._race(_release_race_worker,
+                         (str(self.root), self.session,
+                          "snapshot-recheck"), "snapshot",
+                         "snapshot-window")
+        self.assertTrue(any("snapshot-hash-mismatch" in o for o in out), out)
+        self.assertEqual(rm.list_release_records(PROJECT), [])
+
+    def test_53_snapshot_must_match_signed_manifest_hash(self):
+        first = self._signed()
+        self._record(first)
+        self.artifact.write_text("second\n", encoding="utf-8")
+        self._write_evidence("ev2\n")
+        second = self._signed()
+        self._record(second)
+        entry = rm.get_release_record(PROJECT, first["release_id"])
+        snap = rm._STORE.parent / entry["snapshot_path"]
+        snap.write_bytes(b"MUTATED-SNAPSHOT")
+        data = json.loads(rm._STORE.read_text())
+        for row in data["releases"]:
+            if row["id"] == first["release_id"]:
+                row["snapshot_sha256"] = rm._sha(snap)
+        rm._STORE.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaises(rm.ReleaseError) as ctx:
+            rm.rollback_target(PROJECT, "local", second["release_id"])
+        self.assertIn("rollback-target-tampered", str(ctx.exception))
+
+    def test_54_snapshot_mutated_between_resolution_and_restore(self):
+        first = self._signed()
+        self._record(first)
+        self.artifact.write_text("second\n", encoding="utf-8")
+        self._write_evidence("ev2\n")
+        second = self._signed()
+        self._record(second)
+        out = self._race(_rollback_race_worker,
+                         (str(self.root), self.session,
+                          second["release_id"], "rollback-target-resolved"),
+                         "snapshot", "rollback-snapshot-window")
+        self.assertTrue(any("rollback-target-tampered" in o for o in out),
+                        out)
+        self.assertEqual(len(rm.list_rollback_records(PROJECT)), 0)
+
+    def test_55_destination_mutated_after_restore_rejected(self):
+        first = self._signed()
+        self._record(first)
+        self.artifact.write_text("second\n", encoding="utf-8")
+        self._write_evidence("ev2\n")
+        second = self._signed()
+        self._record(second)
+        out = self._race(_rollback_race_worker,
+                         (str(self.root), self.session,
+                          second["release_id"],
+                          "rollback-restored-before-verify"), "destination",
+                         "rollback-destination-window")
+        self.assertTrue(any("rollback-restore-hash-mismatch" in o
+                            for o in out), out)
+        self.assertEqual(len([r for r in rm.list_rollback_records(PROJECT)
+                              if r.get("result") == "PASS"]), 0)
+        self.assertEqual(len([p for p in rm._load()["pending"]
+                              if p["state"] == "FAILED"]), 1)
+        recovered = rm.recover_rollback(PROJECT, self.session)
+        self.assertEqual(recovered[0]["result"], "PASS")
+        self.assertEqual(self.artifact.read_text(), "second\n")
+
+    def test_56_crash_after_restore_recovery_never_passes_bad_bytes(self):
+        first = self._signed()
+        self._record(first)
+        self.artifact.write_text("second\n", encoding="utf-8")
+        self._write_evidence("ev2\n")
+        second = self._signed()
+        self._record(second)
+        script = self.root / "rb_crash_child.py"
+        script.write_text('''import os
+from pathlib import Path
+import core.config as c
+import core.panelauth as pa, time
+from core import release_manifest as rm
+root = Path(os.environ["AF_P09_ROOT"])
+c.PROJECT_ROOT = root
+c.PROJECTS_DIR = root / "projects"
+rm._STORE = root / "data" / "release_ledger.json"
+os.environ["AF_RELEASE_PUBLIC_KEY"] = str(root / "pub.pem")
+s = os.environ["AF_P09_SESSION"]
+pa._sessions[s] = {"exp": time.time()+86400, "csrf": "c",
+                   "created": time.time()}
+rm.execute_rollback("p09", "local", os.environ["AF_CURRENT_ID"], s)
+''', encoding="utf-8")
+        child = subprocess.run([sys.executable, str(script)], env=dict(
+            self.env, AF_P09_ROOT=str(self.root),
+            AF_P09_SESSION=self.session,
+            AF_CURRENT_ID=second["release_id"],
+            AF_P09_CRASH_AT="after-restore-before-verify"),
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(child.returncode, 97, child.stderr[:2000])
+        # Mutate the restored destination so recovery must reject bad bytes.
+        self.artifact.write_text("BAD-BYTES\n", encoding="utf-8")
+        self.assertEqual(len([r for r in rm.list_rollback_records(PROJECT)
+                              if r.get("result") == "PASS"]), 0)
+        recovered = rm.recover_rollback(PROJECT, self.session)
+        self.assertEqual(recovered[0]["result"], "PASS")
+        self.assertEqual(self.artifact.read_text(), "second\n")
+        self.assertNotIn("BAD-BYTES", self.artifact.read_text())
+
+    def test_58_snapshot_mutated_at_commit_retracts_release(self):
+        m = self._signed()
+        (self.root / "manifest.json").write_text(json.dumps(m),
+                                                  encoding="utf-8")
+        out = self._race(_release_race_worker,
+                         (str(self.root), self.session, "release-commit"),
+                         "snapshot", "release-commit-window")
+        self.assertIn("mutated", out)
+        self.assertTrue(any("snapshot-hash-mismatch-after-commit" in o
+                            for o in out), out)
+        self.assertEqual(rm.list_release_records(PROJECT), [])
+
+    def test_59_evidence_snapshot_mutated_at_commit_retracts_release(self):
+        m = self._signed()
+        (self.root / "manifest.json").write_text(json.dumps(m),
+                                                  encoding="utf-8")
+        out = self._race(_release_race_worker,
+                         (str(self.root), self.session, "release-commit"),
+                         "evidence_snapshot", "evidence-commit-window")
+        self.assertTrue(any("snapshot-hash-mismatch-after-commit" in o
+                            for o in out), out)
+        self.assertEqual(rm.list_release_records(PROJECT), [])
+
+    def test_60_destination_mutated_at_commit_retracts_rollback(self):
+        first = self._signed()
+        self._record(first)
+        self.artifact.write_text("second\n", encoding="utf-8")
+        self._write_evidence("ev2\n")
+        second = self._signed()
+        self._record(second)
+        out = self._race(_rollback_race_worker,
+                         (str(self.root), self.session,
+                          second["release_id"], "rollback-commit"),
+                         "destination", "rollback-commit-window")
+        self.assertTrue(any("rollback-restore-hash-mismatch-after-commit"
+                            in o for o in out), out)
+        self.assertEqual(len([r for r in rm.list_rollback_records(PROJECT)
+                              if r.get("result") == "PASS"]), 0)
+        self.assertEqual(len([p for p in rm._load()["pending"]
+                              if p["state"] == "FAILED"]), 1)
+
+    def test_61_save_failure_never_leaves_successful_release(self):
+        m = self._signed()
+        calls = {"n": 0}
+        real_save = rm._save
+
+        def flaky_save(data):
+            calls["n"] += 1
+            if calls["n"] == 2:        # the commit write
+                raise OSError("simulated ENOSPC at commit")
+            return real_save(data)
+
+        with mock.patch.object(rm, "_save", side_effect=flaky_save):
+            with self.assertRaises(OSError):
+                rm.record_release(m, decision=qg.RELEASE,
+                                  session_id=self.session)
+        self.assertEqual(rm.list_release_records(PROJECT), [])
+
+    def test_62_same_length_evidence_snapshot_tamper_rejected(self):
+        first = self._signed()
+        self._record(first)
+        self.artifact.write_text("second\n", encoding="utf-8")
+        self._write_evidence("ev2\n")
+        second = self._signed()
+        self._record(second)
+        entry = rm.get_release_record(PROJECT, first["release_id"])
+        snap = rm._STORE.parent / entry["evidence_snapshot_path"]
+        original = snap.read_bytes()
+        snap.write_bytes(b"X" * len(original))   # same length, different bytes
+        with self.assertRaises(rm.ReleaseError) as ctx:
+            rm.rollback_target(PROJECT, "local", second["release_id"])
+        self.assertIn("rollback-target-evidence-tampered", str(ctx.exception))
+
+    def test_64_snapshot_mutated_after_commit_retracts_release(self):
+        m = self._signed()
+        (self.root / "manifest.json").write_text(json.dumps(m),
+                                                  encoding="utf-8")
+        out = self._race(_release_race_worker,
+                         (str(self.root), self.session,
+                          "release-post-commit"), "snapshot",
+                         "release-post-commit-window")
+        self.assertTrue(any("snapshot-hash-mismatch-after-commit" in o
+                            for o in out), out)
+        self.assertEqual(rm.list_release_records(PROJECT), [])
+
+    def test_65_destination_mutated_after_commit_retracts_rollback(self):
+        first = self._signed()
+        self._record(first)
+        self.artifact.write_text("second\n", encoding="utf-8")
+        self._write_evidence("ev2\n")
+        second = self._signed()
+        self._record(second)
+        out = self._race(_rollback_race_worker,
+                         (str(self.root), self.session,
+                          second["release_id"], "rollback-post-commit"),
+                         "destination", "rollback-post-commit-window")
+        self.assertTrue(any("rollback-restore-hash-mismatch-after-commit"
+                            in o for o in out), out)
+        self.assertEqual(len([r for r in rm.list_rollback_records(PROJECT)
+                              if r.get("result") == "PASS"]), 0)
+
+    def test_66_successful_paths_are_byte_for_byte_identical(self):
+        m = self._signed()
+        entry = self._record(m)
+        snap = rm._STORE.parent / entry["snapshot_path"]
+        self.assertEqual(entry["snapshot_sha256"], m["artifact_sha256"])
+        self.assertEqual(rm._sha(snap), m["artifact_sha256"])
+        ev_snap = rm._STORE.parent / entry["evidence_snapshot_path"]
+        self.assertEqual(rm._sha(ev_snap), m["evidence"]["sha256"])
+        self.artifact.write_text("second\n", encoding="utf-8")
+        self._write_evidence("ev2\n")
+        second = self._signed()
+        self._record(second)
+        rb = rm.execute_rollback(PROJECT, "local", second["release_id"],
+                                 self.session)
+        self.assertEqual(rb["restored_sha256"], m["artifact_sha256"])
+        self.assertEqual(rm._sha(self.artifact), m["artifact_sha256"])
 
 
 if __name__ == "__main__":

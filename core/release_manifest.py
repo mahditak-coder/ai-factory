@@ -147,6 +147,10 @@ def _sha(path: Path) -> str:
     return production_assets.sha256_file(path)
 
 
+def _bytes_sha(payload: bytes) -> str:
+    return hashlib.sha256(payload).hexdigest()
+
+
 def _contained_path(project: str, rel: str) -> Path:
     """Validate project name and resolve rel INSIDE that project (F2)."""
     if not paths.project_name_valid(project):
@@ -219,6 +223,17 @@ def _finding_codes_ok(manifest: dict) -> bool:
             f.get("status", qg.FAIL) != qg.SKIPPED]
     return (crit == list(manifest.get("critical_findings") or []) and
             high == list(manifest.get("high_findings") or []))
+
+
+_HOOKS: dict[str, object] = {}
+"""Test-only blocking barriers keyed by stage; always empty in production."""
+
+
+def _hook(stage: str) -> None:
+    """Blocking seam so independent processes can mutate state at a boundary."""
+    callback = _HOOKS.get(stage)
+    if callback is not None:
+        callback()
 
 
 def _crash(stage: str) -> None:
@@ -308,8 +323,8 @@ def _evidence_ok(project: str, manifest: dict) -> bool:
         return False
     if not path.is_file():
         return False
-    sha = _sha(path)
-    size = path.stat().st_size
+    payload = path.read_bytes()      # ONE read: hash and size from same bytes
+    sha, size = _bytes_sha(payload), len(payload)
     expected_id = hashlib.sha256(
         ("%s|%s|%s" % (ev.get("path"), sha, size)).encode()).hexdigest()[:24]
     return (sha == ev.get("sha256") and size == ev.get("bytes") and
@@ -601,7 +616,10 @@ def record_release(manifest: dict, *, decision: str, session_id: str,
              "signature": manifest["signature"], "manifest": manifest,
              "history": [{"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                           "action": "released", "actor": actor}]}
+    _hook("release-verified")
     _crash("before-record")
+    snap = _data_path("release_artifacts/" + entry["id"] + ".bin")
+    ev_snap = _data_path("release_artifacts/" + entry["id"] + ".evidence")
     with _LOCK, _lock():
         data = _load()
         _settle_pending_locked(data)
@@ -610,24 +628,93 @@ def record_release(manifest: dict, *, decision: str, session_id: str,
         if _live_pending(data, "rollback"):
             raise ReleaseError("rollback-in-progress")
         _begin_pending_locked(data, "release", entry["id"], entry["project"])
-        artifact = _contained_path(entry["project"], entry["artifact_path"])
-        snap = _data_path("release_artifacts/" + entry["id"] + ".bin")
-        _atomic_write(snap, artifact.read_bytes())
-        entry["snapshot_path"] = str(snap.relative_to(_STORE.parent))
-        entry["snapshot_sha256"] = _sha(snap)
-        # Evidence is snapshotted too, so a later revision cannot invalidate
-        # or silently rewrite an earlier signed release (F3 + F5).
-        ev_snap = _data_path("release_artifacts/" + entry["id"] + ".evidence")
-        ev_file = _contained_path(entry["project"],
-                                  str(entry["evidence"]["path"]))
-        _atomic_write(ev_snap, ev_file.read_bytes())
-        entry["evidence_snapshot_path"] = str(ev_snap.relative_to(
-            _STORE.parent))
-        entry["evidence_snapshot_sha256"] = _sha(ev_snap)
-        entry["seq"] = len(data["releases"]) + 1
-        data["releases"].append(entry)
-        _end_pending_locked(data, entry["id"], "COMPLETED")
-        _save(data)
+        try:
+            # R1: RE-RESOLVE and REVALIDATE inside the lock. Read each source
+            # exactly once, hash those very bytes, and require equality with
+            # the signed manifest BEFORE any snapshot is written.
+            artifact = _contained_path(entry["project"],
+                                       str(manifest["artifact_path"]))
+            ev_file = _contained_path(entry["project"],
+                                      str(manifest["evidence"]["path"]))
+            _hook("release-lock-acquired")
+            art_bytes = artifact.read_bytes()
+            art_hash = _bytes_sha(art_bytes)
+            if art_hash != manifest["artifact_sha256"]:
+                raise ReleaseError("artifact-changed-in-window")
+            ev_bytes = ev_file.read_bytes()
+            ev_hash = _bytes_sha(ev_bytes)
+            ev_meta = manifest["evidence"]
+            if (ev_hash != ev_meta["sha256"] or
+                    len(ev_bytes) != ev_meta["bytes"]):
+                raise ReleaseError("evidence-changed-in-window")
+            _hook("release-rechecked")
+            _crash("before-snapshot")
+            _atomic_write(snap, art_bytes)
+            snap_hash = _sha(snap)
+            if snap_hash != art_hash or snap_hash != manifest["artifact_sha256"]:
+                raise ReleaseError("snapshot-hash-mismatch")
+            # Evidence snapshot gets the same byte-for-byte consistency check.
+            _atomic_write(ev_snap, ev_bytes)
+            ev_snap_hash = _sha(ev_snap)
+            if (ev_snap_hash != ev_hash or
+                    ev_snap_hash != ev_meta["sha256"]):
+                raise ReleaseError("evidence-snapshot-hash-mismatch")
+            entry["snapshot_path"] = str(snap.relative_to(_STORE.parent))
+            entry["snapshot_sha256"] = snap_hash
+            entry["evidence_snapshot_path"] = str(ev_snap.relative_to(
+                _STORE.parent))
+            entry["evidence_snapshot_sha256"] = ev_snap_hash
+            _crash("after-snapshot")
+            _hook("snapshot-recheck")
+            # Final recheck immediately before the append: no successful
+            # record may ever point at bytes that differ from the manifest.
+            if (_sha(snap) != manifest["artifact_sha256"] or
+                    _sha(ev_snap) != ev_meta["sha256"]):
+                raise ReleaseError("snapshot-hash-mismatch")
+            entry["seq"] = len(data["releases"]) + 1
+            for pending in data["pending"]:
+                if (pending.get("id") == entry["id"] and
+                        pending.get("state") == "PENDING"):
+                    pending["state"] = "COMPLETED"
+                    pending["settled_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            data["releases"].append(entry)
+            _hook("release-commit")
+            _save(data)                     # single durable commit
+            _hook("release-post-commit")
+            # Post-commit byte proof is the LAST operation before return: an
+            # external writer that mutated either snapshot inside either
+            # commit seam retracts the record.
+            if (_sha(snap) != manifest["artifact_sha256"] or
+                    _sha(ev_snap) != ev_meta["sha256"]):
+                data["releases"] = [r for r in data["releases"]
+                                    if r.get("id") != entry["id"]]
+                for pending in data["pending"]:
+                    if pending.get("id") == entry["id"]:
+                        pending["state"] = "FAILED"
+                        pending["settled_at"] = time.strftime(
+                            "%Y-%m-%dT%H:%M:%S")
+                _save(data)
+                raise ReleaseError("snapshot-hash-mismatch-after-commit")
+        except Exception:
+            # NEVER report failure while leaving a successful record behind.
+            data["releases"] = [r for r in data["releases"]
+                                if r.get("id") != entry["id"]]
+            for pending in data["pending"]:
+                if pending.get("id") == entry["id"]:
+                    pending["state"] = "FAILED"
+                    pending["settled_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            try:
+                _save(data)
+            except OSError as exc:
+                raise ReleaseError(
+                    "ledger-retraction-failed-record-unreliable") from exc
+            for path in (snap, ev_snap):
+                if path.exists():
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+            raise
     _crash("after-record")
     return entry
 
@@ -662,7 +749,8 @@ def _evidence_snapshot_ok(target: dict) -> bool:
         return False
     if not snap.is_file():
         return False
-    sha, size = _sha(snap), snap.stat().st_size
+    payload = snap.read_bytes()      # ONE read: hash and size from same bytes
+    sha, size = _bytes_sha(payload), len(payload)
     expected_id = hashlib.sha256(
         ("%s|%s|%s" % (ev.get("path"), sha, size)).encode()).hexdigest()[:24]
     return (sha == ev.get("sha256") == target.get(
@@ -670,13 +758,8 @@ def _evidence_snapshot_ok(target: dict) -> bool:
         ev.get("id") == expected_id and ev.get("revision") == sha[:16])
 
 
-def rollback_target(project: str, channel: str, current_id: str) -> dict:
-    """READ-ONLY: resolve the previous VERIFIED, signed release."""
-    rows = [r for r in list_release_records(project)
-            if r.get("channel") == channel and r.get("id") != current_id]
-    if not rows:
-        raise ReleaseError("no-verified-rollback-target")
-    target = sorted(rows, key=lambda r: int(r.get("seq") or 0))[-1]
+def _validate_target(target: dict, project: str) -> dict:
+    """Revalidate signature, manifest and both content-bound snapshots."""
     verify = verify_manifest(target["manifest"], project,
                              require_signature=True,
                              public_key_path=trusted_public_key_path(),
@@ -685,11 +768,41 @@ def rollback_target(project: str, channel: str, current_id: str) -> dict:
     if verify["status"] != opstatus.PASS:
         raise ReleaseError("rollback-target-not-verified")
     snap = _data_path(str(target.get("snapshot_path") or ""))
-    if not snap.is_file() or _sha(snap) != target.get("snapshot_sha256"):
+    if not snap.is_file():
+        raise ReleaseError("rollback-target-tampered")
+    snap_sha = _sha(snap)
+    if (snap_sha != target.get("snapshot_sha256") or
+            snap_sha != (target.get("manifest") or {}).get(
+                "artifact_sha256")):
         raise ReleaseError("rollback-target-tampered")
     if not _evidence_snapshot_ok(target):
         raise ReleaseError("rollback-target-evidence-tampered")
     return target
+
+
+def _resolve_target(rows: list[dict], channel: str, current_id: str) -> dict:
+    candidates = [r for r in rows
+                  if r.get("kind") == "release" and
+                  r.get("channel") == channel and r.get("id") != current_id]
+    if not candidates:
+        raise ReleaseError("no-verified-rollback-target")
+    return sorted(candidates, key=lambda r: int(r.get("seq") or 0))[-1]
+
+
+def _target_from_data_locked(data: dict, project: str, channel: str,
+                             current_id: str) -> dict:
+    """Resolve the target FROM the canonical ledger held under our lock."""
+    rows = [r for r in data["releases"]
+            if not project or r.get("project") == project]
+    return _validate_target(_resolve_target(rows, channel, current_id),
+                            project)
+
+
+def rollback_target(project: str, channel: str, current_id: str) -> dict:
+    """READ-ONLY: resolve the previous VERIFIED, signed release."""
+    return _validate_target(
+        _resolve_target(list_release_records(project), channel, current_id),
+        project)
 
 
 def _rollback_done(data: dict, project: str = "", rollback_id: str = "") -> bool:
@@ -716,20 +829,13 @@ def execute_rollback(project: str, channel: str, current_id: str,
     The pre-rollback destination is backed up so the change is recoverable.
     """
     actor = _trusted_actor(session_id)
-    target = rollback_target(project, channel, current_id)
+    rollback_target(project, channel, current_id)   # early fail-fast only
     if _rollback_done(_load(), project=project):
         raise ReleaseError("rollback-already-executed")
-    dest_rel = destination or str(target["manifest"]["artifact_path"])
-    dest = _contained_path(project, dest_rel)
-    snap = _data_path(str(target["snapshot_path"]))
+    _hook("rollback-target-resolved")
     rollback_id = "rb-" + secrets.token_hex(8)
-    if not dest.is_file():
-        raise ReleaseError("rollback-destination-not-found")
     backup = _data_path("rollback_backups/" + rollback_id + ".bin")
-    backup_sha = ""
-    if dest.is_file():
-        _atomic_write(backup, dest.read_bytes())
-        backup_sha = _sha(backup)
+    entry = None
     with _LOCK, _lock():
         data = _load()
         _settle_pending_locked(data)
@@ -739,36 +845,117 @@ def execute_rollback(project: str, channel: str, current_id: str,
             raise ReleaseError("rollback-in-progress")
         if _rollback_done(data, project=project):
             raise ReleaseError("rollback-already-executed")
+        # R2: re-resolve from canonical ledger state INSIDE the lock and
+        # revalidate signature, manifest and BOTH content-bound snapshots.
+        target = _target_from_data_locked(data, project, channel, current_id)
+        dest_rel = destination or str(target["manifest"]["artifact_path"])
+        dest = _contained_path(project, dest_rel)
+        snap = _data_path(str(target["snapshot_path"]))
+        if not snap.is_file():
+            raise ReleaseError("rollback-target-tampered")
+        snap_bytes = snap.read_bytes()
+        snap_hash = _bytes_sha(snap_bytes)
+        expected_sha = target["manifest"]["artifact_sha256"]
+        if snap_hash != expected_sha or snap_hash != target["snapshot_sha256"]:
+            raise ReleaseError("rollback-target-tampered")
+        if not _evidence_snapshot_ok(target):
+            raise ReleaseError("rollback-target-evidence-tampered")
+        if not dest.is_file():
+            raise ReleaseError("rollback-destination-not-found")
+        _hook("rollback-revalidated")
         _begin_pending_locked(
             data, "rollback", rollback_id, project,
             target_id=target["id"], destination=dest_rel,
-            backup_path=str(backup.relative_to(_STORE.parent))
-            if backup_sha else "", backup_sha256=backup_sha, actor=actor,
+            backup_path="", backup_sha256="", actor=actor,
             session_id=session_id)
-        if backup_sha:
-            _atomic_write(dest, snap.read_bytes())
-        entry = {"id": rollback_id, "kind": "rollback", "project": project,
-                 "channel": channel, "target_id": target["id"],
-                 "target_version": target["version"], "destination": dest_rel,
-                 "snapshot_sha256": target["snapshot_sha256"],
-                 "backup_sha256": backup_sha, "actor": actor,
-                 "actor_trusted": True, "session_id": session_id,
-                 "result": "PASS", "status": opstatus.PASS,
-                 "external_operation": False, "seq": len(data["releases"]) + 1,
-                 "history": [{"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                              "action": "rollback-restored", "actor": actor}]}
-        _crash("before-rollback-record")
-        data["releases"].append(entry)
-        _end_pending_locked(data, rollback_id, "COMPLETED")
-        # Supersede any other rollback marker so a later recovery cannot
-        # restore an old backup over this successful local restore.
-        for pending in data["pending"]:
-            if (pending.get("kind") == "rollback" and
-                    pending.get("id") != rollback_id and
-                    pending.get("state") in ("PENDING", "EXPIRED")):
-                pending["state"] = "SUPERSEDED"
-                pending["settled_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-        _save(data)
+        try:
+            # Re-check the destination immediately before the restore: read
+            # its bytes ONCE, back them up, and restore from the verified
+            # snapshot bytes (not a second read that could be mutated).
+            if not dest.is_file():
+                raise ReleaseError("rollback-destination-not-found")
+            dest_bytes = dest.read_bytes()
+            _atomic_write(backup, dest_bytes)
+            backup_sha = _sha(backup)
+            if backup_sha != _bytes_sha(dest_bytes):
+                raise ReleaseError("rollback-backup-mismatch")
+            for pending in data["pending"]:
+                if pending.get("id") == rollback_id:
+                    pending["backup_path"] = str(backup.relative_to(
+                        _STORE.parent))
+                    pending["backup_sha256"] = backup_sha
+            _save(data)   # durable backup reference before any restore/crash
+            _hook("rollback-before-restore")
+            _crash("before-restore")
+            _atomic_write(dest, snap_bytes)
+            _hook("rollback-restored-before-verify")
+            _crash("after-restore-before-verify")
+            # Byte-for-byte proof AFTER the last mutation boundary and BEFORE
+            # any success can be recorded.
+            restored_sha = _sha(dest)
+            if restored_sha != expected_sha:
+                raise ReleaseError("rollback-restore-hash-mismatch")
+            entry = {"id": rollback_id, "kind": "rollback", "project": project,
+                     "channel": channel, "target_id": target["id"],
+                     "target_version": target["version"],
+                     "destination": dest_rel,
+                     "snapshot_sha256": snap_hash,
+                     "restored_sha256": restored_sha,
+                     "backup_sha256": backup_sha, "actor": actor,
+                     "actor_trusted": True, "session_id": session_id,
+                     "result": "PASS", "status": opstatus.PASS,
+                     "external_operation": False,
+                     "seq": len(data["releases"]) + 1,
+                     "history": [{"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                  "action": "rollback-restored",
+                                  "actor": actor}]}
+            _crash("before-rollback-record")
+            _hook("rollback-commit")
+            for pending in data["pending"]:
+                if (pending.get("id") == rollback_id and
+                        pending.get("state") == "PENDING"):
+                    pending["state"] = "COMPLETED"
+                    pending["settled_at"] = time.strftime(
+                        "%Y-%m-%dT%H:%M:%S")
+                # Supersede any other rollback marker so a later recovery
+                # cannot restore an old backup over this local restore.
+                if (pending.get("kind") == "rollback" and
+                        pending.get("id") != rollback_id and
+                        pending.get("state") in ("PENDING", "EXPIRED")):
+                    pending["state"] = "SUPERSEDED"
+                    pending["settled_at"] = time.strftime(
+                        "%Y-%m-%dT%H:%M:%S")
+            data["releases"].append(entry)
+            _save(data)                     # single durable commit
+            _hook("rollback-post-commit")
+            # Post-commit byte proof is the LAST operation before return.
+            if _sha(dest) != expected_sha:
+                data["releases"] = [r for r in data["releases"]
+                                    if r.get("id") != rollback_id]
+                for pending in data["pending"]:
+                    if pending.get("id") == rollback_id:
+                        pending["state"] = "FAILED"
+                        pending["settled_at"] = time.strftime(
+                            "%Y-%m-%dT%H:%M:%S")
+                _save(data)
+                raise ReleaseError(
+                    "rollback-restore-hash-mismatch-after-commit")
+        except Exception:
+            # No PASS may survive a failed operation; keep a recoverable
+            # FAILED marker and the backup for explicit recovery.
+            data["releases"] = [r for r in data["releases"]
+                                if r.get("id") != rollback_id]
+            for pending in data["pending"]:
+                if pending.get("id") == rollback_id:
+                    pending["state"] = "FAILED"
+                    pending["settled_at"] = time.strftime(
+                        "%Y-%m-%dT%H:%M:%S")
+            try:
+                _save(data)
+            except OSError as exc:
+                raise ReleaseError(
+                    "ledger-retraction-failed-record-unreliable") from exc
+            raise
     _crash("after-rollback-record")
     return entry
 
@@ -783,7 +970,7 @@ def recover_rollback(project: str, session_id: str) -> list[dict]:
         for row in list(data["pending"]):
             if row.get("kind") != "rollback" or row.get("project") != project:
                 continue
-            if row.get("state") not in ("PENDING", "EXPIRED"):
+            if row.get("state") not in ("PENDING", "EXPIRED", "FAILED"):
                 continue
             if finalized or _rollback_done(data, project, row["id"]):
                 # This rollback already completed (or was recovered); never
@@ -814,9 +1001,12 @@ def recover_rollback(project: str, session_id: str) -> list[dict]:
             restored = False
             if backup and backup.is_file() and \
                     _sha(backup) == row.get("backup_sha256"):
+                backup_bytes = backup.read_bytes()
                 if not dest.is_file() or _sha(dest) != row["backup_sha256"]:
-                    _atomic_write(dest, backup.read_bytes())
-                restored = True
+                    _atomic_write(dest, backup_bytes)
+                # Recovery reports PASS only when the restored bytes match the
+                # recorded backup hash; mismatched bytes are never a PASS.
+                restored = _sha(dest) == row["backup_sha256"]
             entry = {"id": "rbr-" + secrets.token_hex(8),
                      "kind": "rollback-recovery", "project": project,
                      "rollback_id": row["id"], "target_id": row.get(

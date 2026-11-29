@@ -129,3 +129,34 @@ key and history rewrite were re-checked and remain PASS.
   channel races; real child-process `os._exit(97)` used for crash/recovery.
 
 Phase 09 remains awaiting independent acceptance. Phase 10 was not started.
+
+## Final integrity remediation R1 / R2 (append-only, same branch)
+
+An independent review of the release/rollback commit paths found byte-integrity
+TOCTOU gaps. All were closed and re-reviewed.
+
+| Finding | Status | Evidence |
+|---|---|---|
+| R1 artifact snapshot integrity | **PASS** | `record_release` re-resolves the artifact/evidence paths and re-hashes them from ONE read under the ledger lock before writing snapshots; the source hash must equal the signed manifest hash; snapshots are written atomically; both snapshot hashes are rechecked before AND after the single durable commit, with retraction if either changed. `rollback_target` now requires the snapshot hash to equal BOTH `snapshot_sha256` and the signed `artifact_sha256`. |
+| R2 rollback TOCTOU | **PASS** | `execute_rollback` re-resolves the target from canonical ledger state under the lock, revalidates signature/manifest/artifact snapshot/evidence snapshot, re-reads and backs up the destination immediately before restore, restores from the verified in-memory snapshot bytes, and proves the restored hash equals the target manifest hash before AND after commit, retracting PASS on any mismatch. Release/rollback pending guards and crash recovery are preserved. |
+| Evidence TOCTOU | **PASS** | Evidence hash and size are always derived from ONE `read_bytes()` payload; same-length tampering is rejected. |
+| Failure paths | **PASS** | Any exception after an append removes that entry and marks pending `FAILED`; a failed retraction save raises `ledger-retraction-failed-record-unreliable` instead of silently leaving a PASS record. |
+
+### Adversarial proof
+Independent processes synchronize on real blocking FIFOs (`os.mkfifo`); no
+timing sleeps are used. Mutation seams cover artifact/evidence before snapshot
+creation, snapshot at commit and post-commit, snapshot between rollback target
+resolution and restore, destination after restore, and destination at commit
+and post-commit. Each mismatch produces a specific rejection with zero PASS
+records; crash at `after-restore-before-verify` and recovery never reports PASS
+for mismatched bytes. `test_50`–`test_65` are the regression cases.
+
+### Post-remediation verification
+- Focused Phase 09 suite: **64 / 64 PASS** (`p9i-t7.log`).
+- Full Python suite: **831 / 831 PASS**, 0 failures/errors (`p9i-full.log`).
+- JS: panel 6/6 PASS, workflow 5/5 PASS, node server 6/6 PASS.
+- `py_compile` exit 0; `git diff --check` clean; three independent review
+  rounds reported no remaining exploitable defect (one inherent, non-exposed
+  post-final-read window is documented as a residual concern).
+
+Phase 09 still awaits independent acceptance. Phase 10 was not started.
