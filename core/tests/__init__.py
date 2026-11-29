@@ -76,8 +76,19 @@ def install_quality_fixture(project: str, artifact_rel: str,
     art = base / artifact_rel
     at = time.strftime("%Y-%m-%dT%H:%M:%S")
     stamp = hashlib.sha256((project + artifact_rel + at).encode()).hexdigest()[:12]
-    receipts = {k: "fixture-" + stamp for k in
-                ("inspect", "tests", "security", "screenshot")}
+    from core import tool_events
+    tool_map = {"inspect": "project.inspect", "tests": "tests.run",
+                "security": "security.scan", "screenshot": "shell.safe_run"}
+    receipts = {}
+    with tool_events._receipt_lock():
+        store = tool_events._load_receipts()
+        for key, tool in tool_map.items():
+            cid = "fix-" + stamp + "-" + key
+            receipts[key] = cid
+            store[cid] = {"call_id": cid, "tool": tool, "project": project,
+                          "status": "PASS" if key != "screenshot" else "BLOCKED",
+                          "at": at, "lifecycle": "TERMINAL"}
+        tool_events._save_receipts(store)
     report = {
         "schema": "afnext-p5-quality-1.0", "project": project,
         "engine": "", "at": at, "dimensions": {}, "findings": [],
@@ -89,7 +100,12 @@ def install_quality_fixture(project: str, artifact_rel: str,
         "schema": "afnext-p5-release-evidence-1.0", "project": project,
         "engine": "", "at": at, "decision": decision,
         "reasons": ["test fixture"], "quality_score": 90.0,
-        "source_digests": {}, "artifacts": {},
+        "source_digests": {
+            "meta.json": {
+                "size": (base / "meta.json").stat().st_size,
+                "sha256": hashlib.sha256(
+                    (base / "meta.json").read_bytes()).hexdigest()}},
+        "artifacts": {},
         "verified_artifacts": {
             artifact_rel: {"size": art.stat().st_size,
                            "sha256": hashlib.sha256(art.read_bytes()).hexdigest()}}}

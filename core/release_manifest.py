@@ -850,6 +850,8 @@ def record_release(manifest: dict, *, decision: str, session_id: str,
                 raise ReleaseError("evidence-changed-in-window")
             _hook("release-rechecked")
             _crash("before-snapshot")
+            # LAST canonical revalidation before any durable snapshot write.
+            _require_canonical_release(snap_manifest)
             _atomic_write(snap, art_bytes)
             snap_hash = _sha(snap)
             if snap_hash != art_hash or snap_hash != snap_manifest["artifact_sha256"]:

@@ -146,6 +146,11 @@ def _save_receipts(items: dict) -> None:
         raise ReceiptStoreError("receipt-store-write-failed:%s" % type(exc).__name__) from exc
 
 
+def load_receipts() -> dict:
+    """Public read of validated durable receipts (fail-closed on corruption)."""
+    return _load_receipts()
+
+
 def initialize_receipt_store() -> dict:
     """Create a genuinely empty store once; never recreate a missing one."""
     with _receipt_lock():

@@ -1,0 +1,199 @@
+"""Phase 10 — receipt authenticity + ledger final quality revalidation."""
+from __future__ import annotations
+
+import json
+import multiprocessing
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+from pathlib import Path
+
+import core.config as config
+import core.confirmations as cf
+import core.panelauth as panelauth
+import core.quality_gate as qg
+import core.release_governance as gov
+import core.release_manifest as rm
+import core.tool_events as te
+from core.tests import install_quality_fixture, trusted_session
+
+PROJECT = "p10-receipt"
+ART = "spec/product.md"
+
+
+def _record_worker(root, session, queue, stage, project=PROJECT):
+    from unittest import mock
+    import core.config as c
+    import core.release_manifest as manifest
+    c.PROJECT_ROOT = Path(root)
+    c.PROJECTS_DIR = Path(root) / "projects"
+    manifest._STORE = Path(root) / "data" / "release_ledger.json"
+    gov._STORE = Path(root) / "data" / "release_gov.json"
+    cf._STORE = Path(root) / "data" / "confirm.json"
+    os.environ[rm.PUBLIC_KEY_ENV] = str(Path(root) / "pub.pem")
+    token = "session-" + str(os.getpid())
+    panelauth._sessions[token] = {"exp": 9e18, "csrf": "c", "created": 0}
+    m = json.loads((Path(root) / "manifest.json").read_text())
+    manifest._HOOKS[stage] = lambda: None
+    try:
+        manifest.record_release(m, decision="RELEASE", session_id=token)
+        queue.put("ok")
+    except Exception as exc:  # noqa: BLE001
+        queue.put("ERR:" + type(exc).__name__ + ":" + str(exc)[:140])
+
+
+class ReceiptLedgerTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.session = trusted_session()
+        os.environ[rm.PUBLIC_KEY_ENV] = str(self.pub) if hasattr(self, "pub") else ""
+        (config.PROJECTS_DIR / PROJECT / "spec").mkdir(parents=True,
+                                                       exist_ok=True)
+        (config.PROJECTS_DIR / PROJECT / "quality").mkdir(parents=True,
+                                                          exist_ok=True)
+        (config.PROJECTS_DIR / PROJECT / "meta.json").write_text(json.dumps({
+            "name": PROJECT, "version": "1.0.0", "type": "webapp"}),
+            encoding="utf-8")
+        (config.PROJECTS_DIR / PROJECT / ART).write_text("# real\n",
+                                                         encoding="utf-8")
+        self.key = self.root / "key.pem"
+        self.pub = self.root / "pub.pem"
+        for args in (["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt",
+                      "rsa_keygen_bits:2048", "-out", str(self.key)],
+                     ["openssl", "pkey", "-in", str(self.key), "-pubout",
+                      "-out", str(self.pub)]):
+            subprocess.run(args, check=True, capture_output=True)
+        os.environ[rm.PUBLIC_KEY_ENV] = str(self.pub)
+        self.env = dict(os.environ, AF_RELEASE_PUBLIC_KEY=str(self.pub),
+                        PYTHONPATH=str(Path(__file__).resolve().parents[2]))
+
+    def _real(self):
+        qg.evaluate(PROJECT, "", do_build=False)
+        qg.record_artifact_digest(PROJECT, ART)
+
+    def _signed(self):
+        install_quality_fixture(PROJECT, ART)
+        m = rm.build_release_manifest(PROJECT, ART, "local")
+        token = gov.request_release_approval(
+            PROJECT, m["release_id"], m["artifact_sha256"], ["local"],
+            self.session, version=m["version"], decision="RELEASE",
+            channel="local", evidence_sha256=m["evidence"]["sha256"]
+        )["confirm_token"]
+        rm.bind_approval(m, token)
+        gov.consume_release_approval(token, PROJECT, self.session,
+            m["release_id"], m["artifact_sha256"],
+            expected_evidence_sha256=m["evidence"]["sha256"])
+        with mock.patch.dict(os.environ,
+                                      {"AF_P09_KEY": str(self.key)}):
+            return rm.sign_manifest(m, key_path_env="AF_P09_KEY",
+                                    session_id=self.session,
+                                    public_key_path=str(self.pub))
+
+    def test_01_forged_receipt_rejected(self):
+        install_quality_fixture(PROJECT, ART)
+        q = config.PROJECTS_DIR / PROJECT / "quality"
+        report = json.loads((q / "quality-report.json").read_text())
+        report["coverage"]["tool_calls"]["tests"] = "forged-call-id"
+        (q / "quality-report.json").write_text(json.dumps(report),
+                                                encoding="utf-8")
+        with self.assertRaises(ValueError) as ctx:
+            qg.canonical_release_evidence(PROJECT, ART)
+        self.assertIn("receipt", str(ctx.exception))
+
+    def test_02_receipt_from_other_project_rejected(self):
+        install_quality_fixture(PROJECT, ART)
+        with te._receipt_lock():
+            store = te._load_receipts()
+            for value in store.values():
+                value["project"] = "other-project"
+            te._save_receipts(store)
+        with self.assertRaises(ValueError) as ctx:
+            qg.canonical_release_evidence(PROJECT, ART)
+        self.assertIn("receipt-binding", str(ctx.exception))
+
+    def test_03_duplicate_and_incomplete_receipts_rejected(self):
+        install_quality_fixture(PROJECT, ART)
+        q = config.PROJECTS_DIR / PROJECT / "quality"
+        report = json.loads((q / "quality-report.json").read_text())
+        calls = report["coverage"]["tool_calls"]
+        calls["security"] = calls["tests"]           # duplicate
+        (q / "quality-report.json").write_text(json.dumps(report),
+                                                encoding="utf-8")
+        with self.assertRaises(ValueError) as ctx:
+            qg.canonical_release_evidence(PROJECT, ART)
+        self.assertIn("receipt-duplicate", str(ctx.exception))
+
+    def test_04_empty_source_digests_rejected(self):
+        index = config.PROJECTS_DIR / PROJECT / "index.html"
+        index.write_text("<html></html>", encoding="utf-8")
+        self.addCleanup(lambda: index.unlink(missing_ok=True))
+        self._real()
+        q = config.PROJECTS_DIR / PROJECT / "quality"
+        ev = json.loads((q / "release-evidence.json").read_text())
+        ev["source_digests"] = {}
+        (q / "release-evidence.json").write_text(json.dumps(ev),
+                                                  encoding="utf-8")
+        with self.assertRaises(ValueError) as ctx:
+            qg.canonical_release_evidence(PROJECT, ART)
+        self.assertIn("digests-incomplete", str(ctx.exception))
+
+    def test_05_fixture_cannot_pass_as_production_evidence(self):
+        # A bare fixture without durable receipts is rejected by the real path.
+        with mock.patch.object(te, "load_receipts", return_value={}):
+            install_quality_fixture(PROJECT, ART)
+            with self.assertRaises(ValueError):
+                qg.canonical_release_evidence(PROJECT, ART)
+
+    def test_06_report_change_between_sign_and_record_rejected(self):
+        m = self._signed()
+        q = config.PROJECTS_DIR / PROJECT / "quality"
+        report = json.loads((q / "quality-report.json").read_text())
+        report["decision"] = "HOLD"
+        (q / "quality-report.json").write_text(json.dumps(report),
+                                                encoding="utf-8")
+        with self.assertRaises(rm.ReleaseError) as ctx:
+            rm.record_release(m, decision="RELEASE", session_id=self.session)
+        self.assertIn("canonical", str(ctx.exception))
+
+    def test_07_report_change_at_ledger_seam_rejected(self):
+        m = self._signed()
+        (Path(self.root) / "manifest.json").write_text(json.dumps(m),
+                                                       encoding="utf-8")
+        q = config.PROJECTS_DIR / PROJECT / "quality"
+        report_path = q / "quality-report.json"
+        original = report_path.read_bytes()
+
+        def mutate():
+            report = json.loads(original)
+            report["decision"] = "BLOCK RELEASE"
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+
+        # Real child process owns the seam; the parent mutates the real file.
+        holder = multiprocessing.Process(target=_record_worker, args=(
+            str(self.root), self.session, multiprocessing.Queue(),
+            "release-rechecked"))
+        holder.start()
+        # Wait deterministically for the ledger lock file to appear.
+        lock = self.root / "data" / "release_ledger.json.lock"
+        deadline = 100
+        while not lock.exists() and deadline:
+            deadline -= 1
+        mutate()
+        holder.join(timeout=30)
+        self.assertFalse(holder.is_alive())
+        self.assertEqual(rm.list_release_records(PROJECT), [])
+
+    def test_08_hold_block_never_recorded(self):
+        for decision in ("HOLD", "BLOCK RELEASE"):
+            install_quality_fixture(PROJECT, ART, decision)
+            with self.assertRaises(rm.ReleaseError):
+                rm.build_release_manifest(PROJECT, ART, "local")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -329,12 +329,47 @@ def canonical_release_evidence(project: str, artifact_path: str = "") -> dict:
         raise ValueError("canonical-quality-evidence-project")
     coverage = report.get("coverage") or {}
     calls = coverage.get("tool_calls") or {}
-    required = ("inspect", "tests", "security", "screenshot")
+    required = {"inspect": "project.inspect", "tests": "tests.run",
+                "security": "security.scan", "screenshot": "shell.safe_run"}
     if not isinstance(calls.get("reads"), list) or \
             any(not calls.get(name) for name in required):
         raise ValueError("canonical-quality-evidence-receipts")
     if not isinstance(report.get("findings"), list) or not report.get("at"):
         raise ValueError("canonical-quality-evidence-incomplete")
+
+    # Receipt authenticity: every referenced call_id must exist in the REAL
+    # durable tool receipt store, bound to this project, tool, evaluation time
+    # and a real recorded outcome. Arbitrary/forged strings are rejected.
+    from core import tool_events
+    try:
+        store = tool_events.load_receipts()
+    except Exception as exc:  # noqa: BLE001 - fail closed on any store issue
+        raise ValueError("canonical-quality-receipt-store-unavailable") from exc
+    seen = set()
+
+    def check_receipt(call_id, tool):
+        key = str(call_id or "")
+        if not key or key in seen:
+            raise ValueError("canonical-quality-receipt-duplicate")
+        seen.add(key)
+        row = store.get(key)
+        if not isinstance(row, dict) or row.get("call_id") != key:
+            raise ValueError("canonical-quality-receipt-forged")
+        if row.get("project") != project or row.get("tool") != tool:
+            raise ValueError("canonical-quality-receipt-binding")
+        if str(row.get("status") or "") not in ("PASS", "FAIL", "BLOCKED"):
+            raise ValueError("canonical-quality-receipt-status")
+        rec_at = str(row.get("at") or "")
+        if not rec_at or rec_at > str(report.get("at")):
+            raise ValueError("canonical-quality-receipt-run-mismatch")
+        return row
+
+    for key, tool in required.items():
+        check_receipt(calls.get(key), tool)
+    for read in calls["reads"]:
+        if not isinstance(read, dict):
+            raise ValueError("canonical-quality-receipt-read-invalid")
+        check_receipt(read.get("call_id"), "project.read_file")
 
     # Recompute the verdict from canonical findings; never trust stored labels.
     decision, reasons = decide(report.get("findings") or [])
@@ -349,6 +384,18 @@ def canonical_release_evidence(project: str, artifact_path: str = "") -> dict:
     digests = evidence.get("source_digests") or {}
     if not isinstance(digests, dict):
         raise ValueError("canonical-quality-digests-invalid")
+    required_sources = ("index.html", "server.py", "AndroidManifest.xml",
+                        "package.json")
+    present_sources = [name for name in required_sources
+                       if paths.resolve_safe(base, name).is_file()]
+    if present_sources and not digests:
+        raise ValueError("canonical-quality-digests-incomplete")
+    for name in present_sources:
+        if name not in digests:
+            raise ValueError("canonical-quality-digests-incomplete:" + name)
+    for name, meta in digests.items():
+        if not isinstance(meta, dict):
+            raise ValueError("canonical-quality-digests-invalid")
     for rel, meta in digests.items():
         path = paths.resolve_safe(base, str(rel))
         if not path.is_file() or \
