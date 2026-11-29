@@ -1131,14 +1131,16 @@ class Handler(BaseHTTPRequestHandler):
         if not project_name_valid(name):
             self._error(400, "نام پروژه نامعتبر است")
             return
-        target = resolve_safe(PROJECTS_DIR, name)
-        if target.exists():
-            raise FileExistsError("پروژه‌ای با این نام از قبل وجود دارد")
-        try:
-            created = factory.create_project(name, ptype, desc)
-        except ValueError as exc:
-            self._error(400, str(exc))
-            return
+        from core import release_manifest as _rm
+        with _rm.destination_locks(name, []):
+            target = resolve_safe(PROJECTS_DIR, name)
+            if target.exists():
+                raise FileExistsError("پروژه‌ای با این نام از قبل وجود دارد")
+            try:
+                created = factory.create_project(name, ptype, desc)
+            except ValueError as exc:
+                self._error(400, str(exc))
+                return
         log.info("factory project create: %s type=%s (uid=%s)",
                  name, ptype, _os.getpid())
         self._json({"ok": True, "project": created}, 201)
@@ -3104,16 +3106,18 @@ class Handler(BaseHTTPRequestHandler):
         if not _Name.match(name):
             self._error(400, "نام پروژه نامعتبر است (حروف، اعداد، خط تیره؛ حداکثر ۶۴ کاراکتر)")
             return
-        project_dir = _resolve_safe(PROJECTS_DIR, name)
-        if project_dir.exists():
-            raise FileExistsError("پروژه‌ای با این نام از قبل وجود دارد")
-        project_dir.mkdir()
-        (project_dir / "README.md").write_text(
-            f"# {name}\n\n{description or ('پروژه ساخته‌شده در ' + APP_NAME)}\n",
-            encoding="utf-8",
-        )
-        log.info("project created: %s", name)
-        self._json({"ok": True, "name": name}, 201)
+        from core import release_manifest as _rm
+        with _rm.destination_locks(name, []):
+            project_dir = _resolve_safe(PROJECTS_DIR, name)
+            if project_dir.exists():
+                raise FileExistsError("پروژه‌ای با این نام از قبل وجود دارد")
+            project_dir.mkdir()
+            (project_dir / "README.md").write_text(
+                f"# {name}\n\n{description or ('پروژه ساخته‌شده در ' + APP_NAME)}\n",
+                encoding="utf-8",
+            )
+            log.info("project created: %s", name)
+            self._json({"ok": True, "name": name}, 201)
 
     def _api_files_list(self, q: dict) -> None:
         project = q.get("project", "")

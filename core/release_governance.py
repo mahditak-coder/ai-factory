@@ -325,6 +325,10 @@ def request_release_approval(project: str, release_id: str,
     subject = approval_subject(project, release_id, artifact_sha256,
                                evidence_sha256)
     token = secrets.token_urlsafe(18)
+    cost_map = {str(row["channel"]): {
+        "cost_usd": float(row["cost_usd"]),
+        "cost_source": str(row.get("cost_source") or "")}
+        for row in (estimate.get("rows") or [])}
     payload = {"project": project, "release_id": release_id,
                "artifact_sha256": artifact_sha256, "channels": list(channels),
                "version": version, "decision": decision,
@@ -332,6 +336,7 @@ def request_release_approval(project: str, release_id: str,
                "cost_usd": estimate["total_usd"], "actor": actor,
                "cost_source": str((estimate.get("rows") or [{}])[0].get(
                    "cost_source") or ""),
+               "cost_map": cost_map,
                "evidence_sha256": evidence_sha256,
                "release_fingerprint": fingerprint}
     with _LOCK, _governance_lock():
@@ -368,7 +373,7 @@ def request_release_approval(project: str, release_id: str,
                "evidence_sha256": evidence_sha256, "cost_usd":
                estimate["total_usd"], "actor": actor, "session_id": session_id,
                "fingerprint": fingerprint, "subject": subject,
-               "state": _RESERVED,
+               "cost_map": cost_map, "state": _RESERVED,
                "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                "expires": time.time() + _RESERVATION_TTL}
         data["reservations"].append(row)
@@ -419,12 +424,17 @@ def consume_release_approval(token: str, project: str, session_id: str,
         try:
             current = estimate_release_cost(project,
                                             payload.get("channels") or [])
-            sources = [r.get("cost_source", "") for r in current.get("rows", [])]
+            current_map = {str(r["channel"]): {
+                "cost_usd": float(r["cost_usd"]),
+                "cost_source": str(r.get("cost_source") or "")}
+                for r in (current.get("rows") or [])}
+            approved_map = payload.get("cost_map")
             if (not current.get("ok") or
                     current["total_usd"] != float(payload.get("cost_usd") or 0) or
-                    not all(sources) or
-                    (payload.get("cost_source") and
-                     sources != [payload["cost_source"]])):
+                    not all(v["cost_source"] for v in current_map.values()) or
+                    not isinstance(approved_map, dict) or
+                    current_map != approved_map or
+                    row.get("cost_map") != approved_map):
                 raise GovernanceError("policy-changed-at-consume")
             _budget_check_locked(data, current, exclude_token=token)
         except GovernanceError:
@@ -451,6 +461,7 @@ def consume_release_approval(token: str, project: str, session_id: str,
             "decision": payload.get("decision", ""),
             "channel": payload.get("channel", ""),
             "cost_usd": float(payload.get("cost_usd") or 0),
+            "cost_map": dict(payload.get("cost_map") or {}),
             "actor": actor, "session_id": session_id,
             "fingerprint": payload.get("release_fingerprint", ""),
             "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
@@ -507,7 +518,7 @@ def claim_delivery(key: str, record: dict, *, session_id: str = "") -> dict:
     project = str((record or {}).get("project") or "")
     release_id = str((record or {}).get("release_id") or "")
     channel = str((record or {}).get("channel") or "")
-    destination = str((record or {}).get("destination") or "")
+    raw_destination = str((record or {}).get("destination") or "")
     if not all((project, release_id, channel)):
         raise GovernanceError("delivery-fields-required")
     from core import release_manifest as rm
@@ -519,9 +530,11 @@ def claim_delivery(key: str, record: dict, *, session_id: str = "") -> dict:
             release.get("decision") != "RELEASE":
         raise GovernanceError("delivery-channel-not-authorized")
     try:
-        rm._contained_path(project, destination or str(
-            release["artifact_path"]))
-    except rm.ReleaseError as exc:
+        effective_rel = raw_destination or str(release["artifact_path"])
+        resolved = rm._contained_path(project, effective_rel)
+        base = rm.paths.project_dir(project).resolve()
+        destination = resolved.relative_to(base).as_posix()
+    except (rm.ReleaseError, ValueError, OSError) as exc:
         raise GovernanceError("delivery-destination-invalid") from exc
     canonical = channel_idempotency_key(project, release_id, channel,
                                         destination)

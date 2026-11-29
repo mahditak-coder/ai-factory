@@ -437,6 +437,9 @@ def verify_manifest(manifest: dict, project: str,
                     check_current_evidence: bool = True) -> dict:
     records = []
     records.append(action_gate.evidence(
+        opstatus.PASS if project and manifest.get("project") == project
+        else opstatus.FAIL, "manifest-project", ""))
+    records.append(action_gate.evidence(
         opstatus.PASS if manifest.get("schema") == SCHEMA else opstatus.FAIL,
         "manifest-schema", ""))
     if check_current_artifact:
@@ -696,8 +699,12 @@ def record_release(manifest: dict, *, decision: str, session_id: str,
         raise ReleaseError("only-release-decision-can-be-recorded")
     if not _valid_id(manifest.get("release_id")):
         raise ReleaseError("invalid-release-id")
+    if delivery is not None and not isinstance(delivery, dict):
+        raise ReleaseError("delivery-must-be-mapping")
     initial_digest = _decision_fingerprint(manifest)
     snap_manifest = copy.deepcopy(manifest)
+    frozen_delivery = copy.deepcopy(delivery) if delivery is not None else {}
+    initial_delivery_digest = _decision_fingerprint(frozen_delivery)
     project = snap_manifest["project"]
     verify = verify_manifest(snap_manifest, project,
                              require_signature=True,
@@ -713,7 +720,8 @@ def record_release(manifest: dict, *, decision: str, session_id: str,
              "actor": actor, "actor_trusted": True,
              "declared_actor": approval.get("actor", ""),
              "session_id": session_id, "approval_id": approval["token"],
-             "evidence": snap_manifest["evidence"], "delivery": delivery or {},
+             "evidence": snap_manifest["evidence"],
+              "delivery": frozen_delivery,
              "signature": snap_manifest["signature"], "manifest": snap_manifest,
              "history": [{"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                           "action": "released", "actor": actor}]}
@@ -742,6 +750,10 @@ def record_release(manifest: dict, *, decision: str, session_id: str,
             if (manifest != snap_manifest or
                     _decision_fingerprint(manifest) != initial_digest):
                 raise ReleaseError("manifest-mutated-by-caller")
+            if ((delivery or {}) != frozen_delivery or
+                    _decision_fingerprint(delivery or {}) !=
+                    initial_delivery_digest):
+                raise ReleaseError("delivery-mutated-by-caller")
             recheck = verify_manifest(
                 snap_manifest, project, require_signature=True,
                 public_key_path=trusted_public_key_path())
@@ -784,7 +796,8 @@ def record_release(manifest: dict, *, decision: str, session_id: str,
             if (_sha(snap) != snap_manifest["artifact_sha256"] or
                     _sha(ev_snap) != ev_meta["sha256"]):
                 raise ReleaseError("snapshot-hash-mismatch")
-            entry["seq"] = len(data["releases"]) + 1
+            entry["seq"] = len([r for r in data["releases"]
+                                if r.get("kind") == "release"]) + 1
             for pending in data["pending"]:
                 if (pending.get("id") == entry["id"] and
                         pending.get("state") == "PENDING"):
@@ -832,6 +845,30 @@ def record_release(manifest: dict, *, decision: str, session_id: str,
     return entry
 
 
+def _validate_chronology(data: dict, project: str = "") -> None:
+    """Append order == unique, dense, positive seq per project/channel."""
+    by_channel: dict[str, list[dict]] = {}
+    for row in data["releases"]:
+        if row.get("kind") != "release":
+            continue
+        if project and row.get("project") != project:
+            continue
+        by_channel.setdefault(str(row.get("channel") or ""), []).append(row)
+    for channel, rows in by_channel.items():
+        seqs = []
+        for row in rows:
+            value = row.get("seq")
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ReleaseError("chronology-invalid-seq")
+            seqs.append(value)
+        if len(set(seqs)) != len(seqs):
+            raise ReleaseError("chronology-duplicate-seq")
+        if sorted(seqs) != list(range(1, len(seqs) + 1)):
+            raise ReleaseError("chronology-nonmonotonic-seq")
+        if seqs != sorted(seqs):
+            raise ReleaseError("chronology-reordered-seq")
+
+
 def verify_ledger_binding(entry: dict, project: str = "") -> None:
     """Reject duplicated/transplanted ledger metadata (R6)."""
     m = entry.get("manifest")
@@ -848,7 +885,8 @@ def verify_ledger_binding(entry: dict, project: str = "") -> None:
         return
     pairs = {"id": "release_id", "channel": "channel", "version": "version",
              "artifact_path": "artifact_path",
-             "artifact_sha256": "artifact_sha256"}
+             "artifact_sha256": "artifact_sha256",
+             "approval_id": "approval_id", "decision": "quality_decision"}
     for ledger_key, manifest_key in pairs.items():
         if entry.get(ledger_key) != m.get(manifest_key):
             raise ReleaseError("ledger-binding-" + ledger_key)
@@ -856,6 +894,10 @@ def verify_ledger_binding(entry: dict, project: str = "") -> None:
     for key in ("path", "sha256", "bytes", "id", "revision"):
         if ev.get(key) != mev.get(key):
             raise ReleaseError("ledger-binding-evidence-" + key)
+    sig, msig = entry.get("signature") or {}, m.get("signature") or {}
+    for key in ("algorithm", "key_id", "signature", "verified"):
+        if sig.get(key) != msig.get(key):
+            raise ReleaseError("ledger-binding-signature-" + key)
     result = verify_manifest(
         m, m["project"], require_signature=True,
         public_key_path=trusted_public_key_path(),
@@ -870,7 +912,11 @@ def list_all_records(project: str = "") -> list[dict]:
 
 
 def list_release_records(project: str = "") -> list[dict]:
-    rows = [r for r in list_all_records(project) if r.get("kind") == "release"]
+    data = _load()
+    _validate_chronology(data, project)
+    rows = [r for r in data["releases"]
+            if r.get("kind") == "release" and
+            (not project or r.get("project") == project)]
     for row in rows:
         verify_ledger_binding(row, project)
     return rows
@@ -951,6 +997,7 @@ def _resolve_target(rows: list[dict], channel: str, current_id: str) -> dict:
 def _target_from_data_locked(data: dict, project: str, channel: str,
                              current_id: str) -> dict:
     """Resolve the target FROM the canonical ledger held under our lock."""
+    _validate_chronology(data, project)
     rows = [r for r in data["releases"]
             if not project or r.get("project") == project]
     for row in rows:
@@ -962,7 +1009,10 @@ def _target_from_data_locked(data: dict, project: str, channel: str,
 
 def rollback_target(project: str, channel: str, current_id: str) -> dict:
     """READ-ONLY: resolve the previous VERIFIED, signed release."""
-    rows = list_all_records(project)
+    data = _load()
+    _validate_chronology(data, project)
+    rows = [r for r in data["releases"]
+            if not project or r.get("project") == project]
     for row in rows:
         if row.get("kind") == "release":
             verify_ledger_binding(row, project)

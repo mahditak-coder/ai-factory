@@ -252,112 +252,119 @@ def list_projects() -> list[dict]:
 def create_project(name: str, ptype: str, description: str) -> dict:
     if ptype not in TYPES:
         raise ValueError("نوع پروژه نامعتبر است: " + str(ptype))
-    d = PROJECTS / name  # validated by caller
-    d.mkdir()
-    meta = {
-        "name": name, "type": ptype, "description": description,
-        "created": datetime.now().isoformat(timespec="seconds"),
-        "modified": datetime.now().isoformat(timespec="seconds"),
-    }
-    write_meta(d, meta)
-    (d / "README.md").write_text(
-        f"# {name}\n\nنوع: {TYPES[ptype]}\n\n{description or 'پروژه AI Factory'}\n",
-        encoding="utf-8")
-    scaffolded = []
-    if ptype == "fullstack-python":
-        from core import scaffold as _scaffold
-        res = _scaffold.scaffold(name, app_title=name)
-        scaffolded = res["files"]
-        with open(d / "README.md", "a", encoding="utf-8") as f:
-            f.write("\n## اجرای قالب Full-Stack\n\n"
-                    "```bash\npython server.py        # یا از زبانه «اجرا»ِ کارخانه\n"
-                    "python tests/test_api.py   # ۱۸ سناریوی خودآزمون واقعی\n```\n")
-    elif ptype == "ai-tool":
-        # OPTIONAL reusable AI capability — only AI-capable projects get the
-        # standalone connector (stdlib-only, OpenCode-free). Nothing is
-        # imposed on other project types.
-        from core import scaffold as _scaffold
-        res = _scaffold.scaffold_ai_module(name)
-        scaffolded = res["files"]
-        with open(d / "README.md", "a", encoding="utf-8") as f:
-            f.write("\n## ماژول هوش مصنوعی مستقل\n\n"
-                    "```python\nfrom app.aiclient import send, status\n```\n"
-                    "تنظیمات: `ai.example.json` → config.json؛ کلید فقط با "
-                    "`AI_API_KEY` (env) یا `AI_API_KEY_FILE`. بدون OpenCode.\n"
-                    "خودآزمون ماژول: `python3 tests/test_aiclient.py`\n\n"
-                    "### صفحه تنظیمات AI (P3)\n\n"
-                    "کلید/مدل/سرویس را از آدرس `/ai.html` بدون ویرایش فایل "
-                    "تنظیم کنید. فعال‌سازی (۳ خط داخل server.py):\n\n"
-                    "```python\nfrom app import ai_admin\n"
-                    "if self.path.startswith(\"/api/ai/\")"
-                    " or self.path in ai_admin.UI_FILES:\n"
-                    "    return ai_admin.handle(self)\n```\n")
-    elif ptype == "pwa":
-        # P8-0: standard installable-PWA base (manifest + service worker +
-        # real icons + shell). The model then customizes APP CONTENT on top
-        # of this guaranteed-valid base — never the PWA plumbing.
-        from core import scaffold as _scaffold
-        res = _scaffold.scaffold_pwa(name, app_title=name)
-        scaffolded = res["files"]
-        with open(d / "README.md", "a", encoding="utf-8") as f:
-            f.write("\n## قالب PWA (قابل نصب)\n\n"
-                    "پایهٔ استاندارد: `manifest.json` + `sw.js` + `icons/` "
-                    "(192 و 512 پیکسل). نصب روی اندروید: کروم → منو → "
-                    "«افزودن به صفحهٔ اصلی». حالت آفلاین با Service Worker "
-                    "پوشش داده می‌شود.\n"
-                    "قانون: manifest.json، sw.js و icons را حذف/خراب نکنید؛ "
-                    "محتوای اپ را در index.html/style.css/app.js کامل کنید.\n")
-    elif ptype == "node-server":
-        # AF-13: real runnable Node.js service — stdlib-only template
-        from core import scaffold as _scaffold
-        res = _scaffold.scaffold_node(name, app_title=name)
-        scaffolded = res["files"]
-        with open(d / "README.md", "a", encoding="utf-8") as f:
-            f.write("\n## اجرای قالب Node.js\n\n"
-                    "```bash\nnode server.js        # یا از زبانهٔ «اجرا»ی کارخانه (PORT env)\n"
-                    "node --test            # ۶ سناریوی خودآزمون واقعی HTTP\n```\n"
-                    "بدون هیچ وابستگی خارجی — فقط کتابخانهٔ استاندارد Node.\n")
-    append_history(name, "create", f"type={ptype} desc={description[:200]}"
-                   + (f" scaffold={len(scaffolded)}files" if scaffolded else ""))
-    if scaffolded and ptype == "fullstack-python":
-        # (P8-0 micro-fix: this hint was previously appended for EVERY
-        # scaffolded type — and duplicated for fullstack-python itself.)
-        same = (path := (d / "README.md"))
-        # append template usage hints to the factory README
-        with open(same, "a", encoding="utf-8") as f:
-            f.write("\n## اجرای قالب Full-Stack\n\n"
-                    "```bash\npython server.py        # یا از زبانه «اجرا»ِ کارخانه\n"
-                    "python tests/test_api.py   # ۱۸ سناریوی خودآزمون واقعی\n```\n")
-    log.info("factory project created: %s (%s)", name, ptype)
-    return {"name": name, "type": ptype, "type_label": TYPES[ptype], **{
-        "created": meta["created"], "modified": meta["modified"]}}
+    from core import paths as _paths, release_manifest as _rm
+    if not _paths.project_name_valid(name):
+        raise ValueError("نام پروژه نامعتبر است")
+    # R4: shared project lock BEFORE the directory becomes visible.
+    with _rm.destination_locks(name, []):
+        d = PROJECTS / name  # validated by caller
+        d.mkdir()
+        meta = {
+            "name": name, "type": ptype, "description": description,
+            "created": datetime.now().isoformat(timespec="seconds"),
+            "modified": datetime.now().isoformat(timespec="seconds"),
+        }
+        write_meta(d, meta)
+        (d / "README.md").write_text(
+            f"# {name}\n\nنوع: {TYPES[ptype]}\n\n{description or 'پروژه AI Factory'}\n",
+            encoding="utf-8")
+        scaffolded = []
+        if ptype == "fullstack-python":
+            from core import scaffold as _scaffold
+            res = _scaffold.scaffold(name, app_title=name)
+            scaffolded = res["files"]
+            with open(d / "README.md", "a", encoding="utf-8") as f:
+                f.write("\n## اجرای قالب Full-Stack\n\n"
+                        "```bash\npython server.py        # یا از زبانه «اجرا»ِ کارخانه\n"
+                        "python tests/test_api.py   # ۱۸ سناریوی خودآزمون واقعی\n```\n")
+        elif ptype == "ai-tool":
+            # OPTIONAL reusable AI capability — only AI-capable projects get the
+            # standalone connector (stdlib-only, OpenCode-free). Nothing is
+            # imposed on other project types.
+            from core import scaffold as _scaffold
+            res = _scaffold.scaffold_ai_module(name)
+            scaffolded = res["files"]
+            with open(d / "README.md", "a", encoding="utf-8") as f:
+                f.write("\n## ماژول هوش مصنوعی مستقل\n\n"
+                        "```python\nfrom app.aiclient import send, status\n```\n"
+                        "تنظیمات: `ai.example.json` → config.json؛ کلید فقط با "
+                        "`AI_API_KEY` (env) یا `AI_API_KEY_FILE`. بدون OpenCode.\n"
+                        "خودآزمون ماژول: `python3 tests/test_aiclient.py`\n\n"
+                        "### صفحه تنظیمات AI (P3)\n\n"
+                        "کلید/مدل/سرویس را از آدرس `/ai.html` بدون ویرایش فایل "
+                        "تنظیم کنید. فعال‌سازی (۳ خط داخل server.py):\n\n"
+                        "```python\nfrom app import ai_admin\n"
+                        "if self.path.startswith(\"/api/ai/\")"
+                        " or self.path in ai_admin.UI_FILES:\n"
+                        "    return ai_admin.handle(self)\n```\n")
+        elif ptype == "pwa":
+            # P8-0: standard installable-PWA base (manifest + service worker +
+            # real icons + shell). The model then customizes APP CONTENT on top
+            # of this guaranteed-valid base — never the PWA plumbing.
+            from core import scaffold as _scaffold
+            res = _scaffold.scaffold_pwa(name, app_title=name)
+            scaffolded = res["files"]
+            with open(d / "README.md", "a", encoding="utf-8") as f:
+                f.write("\n## قالب PWA (قابل نصب)\n\n"
+                        "پایهٔ استاندارد: `manifest.json` + `sw.js` + `icons/` "
+                        "(192 و 512 پیکسل). نصب روی اندروید: کروم → منو → "
+                        "«افزودن به صفحهٔ اصلی». حالت آفلاین با Service Worker "
+                        "پوشش داده می‌شود.\n"
+                        "قانون: manifest.json، sw.js و icons را حذف/خراب نکنید؛ "
+                        "محتوای اپ را در index.html/style.css/app.js کامل کنید.\n")
+        elif ptype == "node-server":
+            # AF-13: real runnable Node.js service — stdlib-only template
+            from core import scaffold as _scaffold
+            res = _scaffold.scaffold_node(name, app_title=name)
+            scaffolded = res["files"]
+            with open(d / "README.md", "a", encoding="utf-8") as f:
+                f.write("\n## اجرای قالب Node.js\n\n"
+                        "```bash\nnode server.js        # یا از زبانهٔ «اجرا»ی کارخانه (PORT env)\n"
+                        "node --test            # ۶ سناریوی خودآزمون واقعی HTTP\n```\n"
+                        "بدون هیچ وابستگی خارجی — فقط کتابخانهٔ استاندارد Node.\n")
+        append_history(name, "create", f"type={ptype} desc={description[:200]}"
+                       + (f" scaffold={len(scaffolded)}files" if scaffolded else ""))
+        if scaffolded and ptype == "fullstack-python":
+            # (P8-0 micro-fix: this hint was previously appended for EVERY
+            # scaffolded type — and duplicated for fullstack-python itself.)
+            same = (path := (d / "README.md"))
+            # append template usage hints to the factory README
+            with open(same, "a", encoding="utf-8") as f:
+                f.write("\n## اجرای قالب Full-Stack\n\n"
+                        "```bash\npython server.py        # یا از زبانه «اجرا»ِ کارخانه\n"
+                        "python tests/test_api.py   # ۱۸ سناریوی خودآزمون واقعی\n```\n")
+        log.info("factory project created: %s (%s)", name, ptype)
+        return {"name": name, "type": ptype, "type_label": TYPES[ptype], **{
+            "created": meta["created"], "modified": meta["modified"]}}
 
 
 def rename_project(old: str, new: str) -> dict:
-    old_dir = paths.project_dir(old)
-    if not paths.project_name_valid(new):
-        raise ValueError("نام جدید نامعتبر است")
-    new_dir = paths.resolve_safe(PROJECTS, new)
-    if new_dir.exists():
-        raise FileExistsError("پروژه‌ای با این نام از قبل وجود دارد")
-    old_dir.rename(new_dir)
-    meta = read_meta(new_dir)
-    meta["name"] = new
-    meta["modified"] = datetime.now().isoformat(timespec="seconds")
-    write_meta(new_dir, meta)
-    append_history(new, "rename", f"from {old}")
-    log.info("factory project renamed %s -> %s", old, new)
-    return {"old": old, "new": new}
-
+    from core import release_manifest as _rm
+    with _rm.destination_locks(old, []), _rm.destination_locks(new, []):
+        old_dir = paths.project_dir(old)
+        if not paths.project_name_valid(new):
+            raise ValueError("نام جدید نامعتبر است")
+        new_dir = paths.resolve_safe(PROJECTS, new)
+        if new_dir.exists():
+            raise FileExistsError("پروژه‌ای با این نام از قبل وجود دارد")
+        old_dir.rename(new_dir)
+        meta = read_meta(new_dir)
+        meta["name"] = new
+        meta["modified"] = datetime.now().isoformat(timespec="seconds")
+        write_meta(new_dir, meta)
+        append_history(new, "rename", f"from {old}")
+        log.info("factory project renamed %s -> %s", old, new)
+        return {"old": old, "new": new}
 
 def delete_project(name: str, confirm: bool) -> None:
-    if confirm is not True:
-        raise PermissionError("حذف پروژه نیازمند تأیید صریح کاربر است (confirm=true)")
-    d = paths.project_dir(name)
-    import shutil
-    shutil.rmtree(d)
-    log.info("factory project deleted: %s", name)
-
+    from core import release_manifest as _rm
+    with _rm.destination_locks(name, []):
+        if confirm is not True:
+            raise PermissionError("حذف پروژه نیازمند تأیید صریح کاربر است (confirm=true)")
+        d = paths.project_dir(name)
+        import shutil
+        shutil.rmtree(d)
+        log.info("factory project deleted: %s", name)
 
 def touch(project: str, detail: str = "") -> None:
     d = paths.project_dir(project)
