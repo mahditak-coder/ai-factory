@@ -247,3 +247,5 @@ Phase 07 is submitted for final independent review; the implementing agent does 
 ## Phase 08 (append-only superseding record)
 - Phase 07 ACCEPTED at `27a3395cd7ef3c84ab3ffc3ed238b5a08811c584`; Phase 08 ACTIVE on `rebuild/phase-08-quality-security`; Phase 09 NOT AUTHORIZED.
 - 13 Phase 08 adversarial tests; full core suite 758/758 PASS; JS suites PASS; py_compile and git diff --check clean. Live provider/CI/browser NOT TESTED.
+## Phase 08 final sed closure (append-only)
+- All sed/find/git file-write vectors through the headless shell allowlist are rejected; read-only capabilities preserved. Phase 08 tests 17/17, full core 762/762 PASS.

@@ -70,6 +70,49 @@ def assert_clean(env: dict) -> list[str]:
     return sorted(k for k in (env or {}) if is_secret_name(k))
 
 
+def _sed_script_safe(script: str) -> bool:
+    """Allow only read-only sed scripts; reject any file-writing command."""
+    import re as _re
+    text = str(script or "")
+    for part in _re.split(r"[;\n]", text):
+        part = part.strip()
+        if not part:
+            continue
+        # Strip numeric/$ addresses (e.g. 1,5 or $).
+        rest = _re.sub(r"^[0-9$]+(?:,[0-9$]+)?", "", part)
+        # Strip /regex/ addresses (and a following ,N address).
+        while True:
+            m = _re.match(r"^/(?:\\.|[^/])*/", rest)
+            if not m:
+                break
+            rest = rest[m.end():]
+            m2 = _re.match(r"^,[0-9$]+", rest)
+            if m2:
+                rest = rest[m2.end():]
+        rest = rest.strip()
+        # Substitution: s<delim>...<delim>...<delim><flags> — w flag writes.
+        if rest.startswith("s") and len(rest) > 1 and \
+                rest[1] not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\\":
+            delim = rest[1]
+            found = 0
+            for i in range(1, len(rest)):
+                if rest[i] == delim and rest[i - 1] != "\\":
+                    found += 1
+                    if found == 3:
+                        if "w" in rest[i + 1:].lower():
+                            return False
+                        break
+            continue
+        # Bare command letter: w/W write the pattern space to a file.
+        cm = _re.match(r"^([A-Za-z])", rest)
+        if cm and cm.group(1).lower() == "w":
+            return False
+        # Standalone w/W anywhere in a script is a write command.
+        if _re.search(r"(?:^|[;\s])[wW](?:\s|$)", part):
+            return False
+    return True
+
+
 def _safe_shell(command: str, root: Path) -> bool:
     """Validate a headless shell command instead of blanket-rejecting it.
 
@@ -154,15 +197,29 @@ def _safe_shell(command: str, root: Path) -> bool:
         # would execute arbitrary code, so it stays forbidden.
         if verb == "php" and (len(seg) < 2 or seg[1] != "-l"):
             return False
-        dangerous_flags = {"-delete", "-exec", "-execdir", "-ok", "-f",
-                           "-i", "-in-place", "--in-place", "-e", "--exec",
-                           "--eval", "-c", "--command", "-r", "-R",
-                           "--recursive", "--force"}
+        dangerous_flags = {"-delete", "-exec", "-execdir", "-ok", "-okdir",
+                           "-f", "-i", "-in-place", "--in-place", "-e",
+                           "--exec", "--eval", "-c", "--command", "-r", "-R",
+                           "--recursive", "--force", "--expression", "--file",
+                           "-fprint", "-fprint0", "-fprintf", "-fls",
+                           "--output"}
         for tok in seg[1:]:
-            if deny.match(tok) or tok.lower() in dangerous_flags:
+            low = tok.lower()
+            if deny.match(tok) or low in dangerous_flags or \
+                    low.startswith("--output=") or \
+                    low.startswith("-fprint") or \
+                    low.startswith("--expression=") or \
+                    low.startswith("--file="):
                 return False
             if tok.startswith("-"):
                 continue
+            if verb == "sed":
+                # The first non-flag operand is the sed SCRIPT. It must be
+                # provably read-only; remaining operands are file paths.
+                script = next((t for t in seg[1:] if not t.startswith("-")),
+                              None)
+                if script is not None and not _sed_script_safe(script):
+                    return False
             # Path-like token: must stay inside the project.
             if "/" in tok or tok.startswith("."):
                 p = Path(tok)

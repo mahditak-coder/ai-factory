@@ -246,6 +246,79 @@ class QualitySecurityTest(unittest.TestCase):
             path = link
             resolved = path.resolve()
             self.assertNotEqual(resolved.parent, exports.resolve())
+    # ------------------------------------------------- sed write blocking
+    def test_14_sed_write_forms_rejected_with_exact_result(self):
+        bad = [
+            "sed 'w out.txt' keep.txt",
+            "sed 'w out.txt' keep.txt",
+            "sed '1w out.txt' keep.txt",
+            "sed -n 'w out.txt' keep.txt",
+            "sed 's/keep/new/w out.txt' keep.txt",
+            "sed 's|keep|new|w out.txt' keep.txt",
+            "sed 's/keep/new/;w out.txt' keep.txt",
+            "sed 'W out.txt' keep.txt",
+            "sed '2,4w out.txt' keep.txt",
+            "sed --expression='w out.txt' keep.txt",
+        ]
+        with mock.patch.object(paths, "project_dir",
+                               return_value=self.file.parent):
+            for command in bad:
+                with self.subTest(command=command):
+                    self.assertEqual(boundary.headless_permission(
+                        "shell", command, self.project), "reject", command)
+
+    def test_15_sed_write_does_not_create_or_modify_files(self):
+        import shlex
+        import subprocess
+        real_out = self.file.parent / "out.txt"
+        commands = [
+            "sed 'w out.txt' keep.txt",
+            "sed 's/keep/new/w out.txt' keep.txt",
+            "sed 'W out.txt' keep.txt",
+        ]
+        # Prove every command really WOULD write the file (vulnerability proof)
+        # in a throwaway directory; this is not the protected project.
+        for command in commands:
+            with self.subTest(proof=command):
+                sandbox = Path(tempfile.mkdtemp())
+                (sandbox / "keep.txt").write_text("keep", encoding="utf-8")
+                subprocess.run(shlex.split(command), cwd=str(sandbox),
+                               shell=False, capture_output=True, text=True)
+                self.assertTrue((sandbox / "out.txt").exists(), command)
+        # The protected project: policy rejects, no file is created or changed.
+        with mock.patch.object(boundary, "headless_permission",
+                               wraps=boundary.headless_permission) as gate:
+            for command in commands:
+                with mock.patch.object(paths, "project_dir",
+                                       return_value=self.file.parent):
+                    verdict = boundary.headless_permission(
+                        "shell", command, self.project)
+                self.assertEqual(verdict, "reject", command)
+                self.assertFalse(real_out.exists())
+                self.assertEqual(self.file.read_text(), "keep")
+        self.assertEqual(gate.call_count, len(commands))
+
+    def test_16_other_allowed_verbs_cannot_write_files(self):
+        bad = ["find . -fprint out.txt", "find . -fprintf out.txt x",
+               "find . -fls out.txt", "git diff --output=out.txt",
+               "git status --output out.txt", "git -c x=y status"]
+        with mock.patch.object(paths, "project_dir",
+                               return_value=self.file.parent):
+            for command in bad:
+                with self.subTest(command=command):
+                    self.assertEqual(boundary.headless_permission(
+                        "shell", command, self.project), "reject", command)
+
+    def test_17_readonly_sed_and_other_commands_still_allowed(self):
+        good = ["sed 's/keep/new/p' keep.txt", "sed -n '1,2p' keep.txt",
+                "find . -type f",
+                "grep -n keep keep.txt", "cat keep.txt", "pwd"]
+        with mock.patch.object(paths, "project_dir",
+                               return_value=self.file.parent):
+            for command in good:
+                with self.subTest(command=command):
+                    self.assertEqual(boundary.headless_permission(
+                        "shell", command, self.project), "once", command)
 
 
 if __name__ == "__main__":

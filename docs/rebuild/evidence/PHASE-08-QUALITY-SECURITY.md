@@ -32,3 +32,9 @@ Source: `rebuild/phase-08-quality-security` from accepted Phase 07 commit
 - No live provider/model, paid operation, external service, or real release executed.
 
 NOT TESTED: CI, real browser E2E, live provider/model, Android/Termux native security tooling.
+
+## Final sed write-command closure
+- Finding: `sed` was allowed and its script operand was not checked; `sed 'w out.txt'` (and `1w`, `W`, `s/.../.../w`, `s|...|...|w`, `;w` forms) wrote files in headless mode.
+- Fix: `_sed_script_safe()` rejects every sed write command after stripping addresses; dangerous flags extended with `--expression`, `--file`, `-fprint*`, `-fls`, `--output` for find/git/sed.
+- Proof: every listed write form returns `reject` via `headless_permission`; a sandbox run proves each command really creates the file; the protected project file is unchanged; read-only sed/find/grep/cat commands still return `once`.
+- Tests: Phase 08 17/17; full core 762/762 PASS (85.287s); JS suites PASS; py_compile and diff-check clean.
