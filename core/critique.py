@@ -1524,6 +1524,63 @@ def recover_decision(project: str, stage_id: str) -> dict:
     return {"ok": True, "workflow": result}
 
 
+def propose_decision_confirmation(project: str, stage_id: str,
+                                  review_id: str, session_id: str) -> dict:
+    """Mint the EXACT one-shot token required by :func:`human_decision`.
+
+    The UI must never ask the user to type a token or invent an approval id.
+    All bound values are derived here from canonical ledger state and the
+    authenticated session; no new approval system is introduced.
+    """
+    from core import confirmations, panelauth, workflow as wf
+
+    principal = panelauth.principal_for_session(session_id)
+    if not principal:
+        raise CritiqueError("authenticated-session-required")
+    review = _latest(review_id)
+    if review is None or review.get("kind") != "review" or \
+            review.get("project") != project or \
+            review.get("stage_id") != stage_id:
+        raise CritiqueError("review-not-bound-to-stage")
+    verdict = _latest_verdict(review_id)
+    info = _stage_artifact(project, stage_id)
+    if verdict is None or verdict.get("reviewed_sha256") != info["sha256"]:
+        raise CritiqueError("valid-verdict-required")
+    if verdict.get("decision") != "pass":
+        raise CritiqueError("verdict-does-not-allow-approval")
+    rec = wf.by_project(project)
+    stage = next((st for st in (rec or {}).get("stages") or []
+                  if st["id"] == stage_id), None)
+    if (rec or {}).get("status") != wf.AWAIT_REVIEW or \
+            not stage or stage.get("status") != wf.AWAIT_REVIEW:
+        raise CritiqueError("workflow-not-awaiting-review")
+    option = "accept-current"
+    rejected = [{"option": "revise", "reason":
+                 "human selected the reviewed option", "owner": "user"}]
+    evidence = [info["path"]]
+    cycle = _cycle_of(review_id)
+    fp = decision_fingerprint(project, review["workflow_id"], stage_id,
+                              review_id, info["path"], info["sha256"],
+                              info["version_no"], option, cycle, rejected,
+                              evidence, principal, session_id)
+    payload = {"project": project, "workflow_id": review["workflow_id"],
+               "stage_id": stage_id, "review_id": review_id,
+               "artifact_path": info["path"],
+               "artifact_sha256": info["sha256"],
+               "option": option, "cycle": cycle,
+               "decision_fingerprint": fp,
+               "decision_id": "dec-" + hashlib.sha256(("|".join([
+                   project, review["workflow_id"], stage_id, review_id,
+                   info["path"], info["sha256"], str(info["version_no"]),
+                   option, str(cycle), principal])).encode()).hexdigest()[:20]}
+    cf = confirmations.create(project, "phase07-human-decision", payload,
+                              "تصمیم انسانی معتبر را تأیید می کنید؟", session_id)
+    return {"confirm_token": cf["confirm_token"],
+            "decision_id": payload["decision_id"],
+            "expires_in_s": cf.get("expires_in_s", 0),
+            "question": cf["question"]}
+
+
 def human_decision(project: str, stage_id: str, review_id: str,
                    option: str, confirm_token: str, session_id: str,
                    reject_note: str = "") -> dict:

@@ -63,7 +63,8 @@ body { background:var(--wf-bg); color:var(--wf-text); margin:0;
 .wf-question h3 { margin:0 0 8px; font-size:.9rem; }
 .wf-question button,.wf-actions button { border:1px solid var(--wf-line);
   background:#202c42; color:var(--wf-text); border-radius:9px; padding:9px 12px;
-  margin:4px 4px 4px 0; font-size:.82rem; }
+  margin-block:4px; margin-inline-end:4px; font-size:.82rem;
+  min-height:44px; }
 .wf-question button.sel { background:var(--wf-blue); color:#06122a; }
 .wf-question input { background:#0b101b; color:var(--wf-text);
   border:1px solid var(--wf-line); border-radius:8px; padding:8px; width:100%;
@@ -86,4 +87,7 @@ body { background:var(--wf-bg); color:var(--wf-text); margin:0;
 @media (max-width:760px) {
   .wf-setup,.wf-grid { grid-template-columns:1fr; }
   .wf-shell { padding:8px 10px 30px; }
+  .wf-actions,.wf-question { position:sticky; inset-block-end:0;
+    background:#121826; z-index:2; padding-block:6px; }
+  .wf-question button,.wf-actions button { min-width:48px; min-height:44px; }
 }

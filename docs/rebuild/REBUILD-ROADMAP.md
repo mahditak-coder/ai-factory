@@ -69,3 +69,18 @@ Phase 09 — Release & Governance — implemented on `rebuild/phase-09-release-g
 - Verification (exit 0): four Phase 09 modules 161/161 PASS (log `p9k-v1.log`, sha256 `38d86a577acfb24118c09f33403cafa75206679923b36cf4214bcd527483a2a4`); full Python 928/928 PASS (log `p9k-v2.log`, sha256 `d4dbf8aef1d072b7ef0e609d19b38b2f4bd44fa41c5bef8c5092aab0d62296d9`); JS 6/6 + 5/5 + 6/6 PASS; `py_compile` exit 0; `git diff --check` clean.
 - Environment: Android aarch64, Python 3.14.10, OpenSSL 3.6.5, Node v24.22.2; isolated clone; original `~/AI-Factory` untouched. Evaluator: implementing agent; NO CI workflow executed.
 - Status: AWAITING INDEPENDENT ACCEPTANCE — NOT ACCEPTED by the implementing agent. Phase 10 NOT STARTED. Advisory flock protects only cooperating writers; arbitrary non-cooperating processes are NOT excluded. NOT TESTED: CI, external publishing, live provider/model, browser E2E, real payment/billing.
+
+## Phase 09 acceptance + Phase 10 implementation — canonical status (append-only, 2026-11-29T17:41:56Z)
+- Phase 09 ACCEPTED at the exact accepted base `f9cc88147bf9f5d7ddbc2791e105d74d67033d73` on `rebuild/phase-09-release-governance` (per explicit mission acceptance; ancestry from Phase 08 `037c365f56af2e43941b6733e53b8b161b0aee73` verified). Every earlier "Phase 09 NOT ACCEPTED / awaiting independent review / Phase 10 NOT AUTHORIZED" entry is preserved as history and SUPERSEDED by this block. Phase 09 source was not modified in this phase.
+- Phase 10 ACTIVE on `rebuild/phase-10-workspace-e2e`, created directly from the accepted Phase 09 base. Status: AWAITING INDEPENDENT REVIEW AND FINAL USER ACCEPTANCE — NOT ACCEPTED by the implementing agent. Rebuild status: IN PROGRESS (not COMPLETED until final acceptance). Phase 11 does not exist and was not started.
+- Current branch HEAD after this commit: tip of `rebuild/phase-10-workspace-e2e` on GitHub; authoritative live pointer: `git ls-remote https://github.com/mahditak-coder/ai-factory.git refs/heads/rebuild/phase-10-workspace-e2e`. A commit cannot contain its own SHA; no stale literal pointer is asserted.
+- Delivered: single canonical decision centre with `?legacy=1` rollback flag; exact bound critique confirmation API instead of a free-text token; mobile/RTL fixes; request-bound workflow; secret-free CI; real request→approval→execution→workflow→critique→quality→signed-release E2E with a labelled MOCK local producer.
+- Verification (all exit 0): Phase 10 API 5/5 (`p10-t5.log` sha256 `a1c00336…`), UI static 26/26 (`p10-ui.log` sha256 `597201d8…`), E2E 6/6 (`p10-e2e2.log` sha256 `7f4cee44…`), full Python 933/933 (`p10-full.log` sha256 `2ad65e9d…`), JS 6/6 + 5/5 + 6/6, `py_compile` exit 0, `git diff --check` clean.
+- NOT TESTED: CI workflow execution (file added, not run locally), live provider/model, browser/device E2E, external publishing, payment/billing. Advisory flock protects cooperating writers only. ADR-014 and ADR-026 remain unchanged.
+
+## CI delivery note (append-only)
+`.github/workflows/phase10.yml` could not be pushed: the available GitHub token
+is refused when creating/updating workflow files without `workflow` scope. The
+exact workflow definition is therefore delivered as the tracked template
+`docs/rebuild/ci/phase10.yml.example` (identical content, no secrets). CI run
+result remains **NOT TESTED / BLOCKED by token scope**; no CI PASS is claimed.

@@ -95,13 +95,33 @@ PBKDF2، نقش admin/user، CSRF، پنل مدیر، CRUD نمونه (مشتر�
 اتصال AI Workspace به OpenCode v2.2.6 از طریق `opencode serve` (جزو خود OpenCode).
 
 
-## AF NEXT Rebuild Blueprint ( Persian)
+## AF NEXT Rebuild — Workspace onboarding
 
-This repository also hosts the permanent, audited rebuild blueprint for AI Factory. The rebuild is **NOT STARTED**; Phase 01 is waiting for explicit user authorization.
+The audited ten-phase rebuild is implemented through Phase 10 (Workspace &
+End-to-End). Phase 09 is accepted; Phase 10 awaits independent review. No
+Phase 11 exists. Live providers, browser E2E, external publishing and payments
+are **NOT TESTED** in the public automated checks.
+
+Supported local setup (no secrets in the repository):
+1. Run the local server on `127.0.0.1:8580` only (never bind a public interface).
+2. Open the Persian RTL Workspace at `/workspace.html`; the first-run admin
+   setup is done in the browser (`/api/panel/init`). Passwords stay in the
+   local private `data/` directory and are never returned to the browser.
+3. Submit a request, answer only essential questions, review the explicit
+   approval card, then follow the single decision centre. Blockers are shown
+   openly; HOLD and BLOCK RELEASE never become an automatic PASS.
+4. Review artifacts and version/provenance in the Studio (`workflow.html`).
+   Use `?legacy=1` on the Workspace to restore the previous decision surfaces
+   (feature-flag rollback until independent E2E acceptance).
+5. Local automated checks (no secrets, no live service):
+   `python3 scripts/ai-factory-test-workspace-ui` and
+   `python3 scripts/ai-factory-test-p10-e2e` (deterministic local producer).
+   CI definition template: `docs/rebuild/ci/phase10.yml.example` (activation requires a token with workflow scope; CI run NOT TESTED).
 
 - [Current state](docs/rebuild/CURRENT-STATE.md)
 - [Master architecture](docs/rebuild/MASTER-ARCHITECTURE.md)
 - [Ten-phase roadmap](docs/rebuild/REBUILD-ROADMAP.md)
 - [Continue here](docs/rebuild/CONTINUE-HERE.md)
+- [Phase 10 evidence](docs/rebuild/evidence/PHASE-10-WORKSPACE-E2E.md)
 
-خلاصه: بازسازی بر اساس ممیزی مستقل مستند شده است، هیچ فاز اجرا نشده و فقط اسناد در شاخه `rebuild/blueprint-v1` منتشر میشوند.
+خلاصه: بازسازی تا فاز ۱۰ پیادهسازی شده است؛ فاز ۱۰ منتظر بررسی مستقل است و فاز ۱۱ وجود ندارد.

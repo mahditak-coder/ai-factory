@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Phase 10 — portable static checks for the Workspace UI.
+
+No browser, no server, no secrets. Checks the REAL dashboard files for RTL,
+mobile-first rules, safe decision surfaces and JS syntax.
+"""
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+DASH = ROOT / "dashboard"
+PAGES = ("index.html", "workspace.html", "workflow.html", "factory.html")
+JS = ("app.js", "common.js", "decision-center.js", "design.js", "factory.js",
+      "msgtime.js", "panel.js", "work.js", "workflow.js")
+
+results: list[tuple[str, bool, str]] = []
+
+
+def check(name: str, ok: bool, detail: str = "") -> None:
+    results.append((name, bool(ok), detail))
+
+
+for page in PAGES:
+    text = (DASH / page).read_text(encoding="utf-8")
+    check(page + ":rtl", 'lang="fa"' in text and 'dir="rtl"' in text)
+    check(page + ":viewport", "viewport" in text)
+
+for script in JS:
+    path = DASH / script
+    if not path.exists():
+        check(script + ":syntax", False, "missing file")
+        continue
+    proc = subprocess.run(["node", "--check", str(path)],
+                          capture_output=True, text=True)
+    check(script + ":syntax", proc.returncode == 0,
+          proc.stderr.strip()[:160])
+
+workspace = (DASH / "workspace.html").read_text(encoding="utf-8")
+check("workspace:single-decision-container", 'id="dcActions"' in workspace)
+check("workspace:decision-center-script",
+      "decision-center.js" in workspace)
+check("workspace:legacy-flag-document", "legacy" in
+      (DASH / "decision-center.js").read_text(encoding="utf-8"))
+
+workflow_js = (DASH / "workflow.js").read_text(encoding="utf-8")
+check("workflow:no-token-placeholder",
+      "confirmation token" not in workflow_js.lower())
+check("workflow:canonical-confirmation-route",
+      "/api/workflow/critique/confirmation" in workflow_js)
+
+css = (DASH / "workspace.css").read_text(encoding="utf-8")
+wf_css = (DASH / "workflow.css").read_text(encoding="utf-8")
+check("workspace:logical-props", "margin-inline-start" in css or
+      "padding-inline-start" in css)
+check("workspace:mobile-media", "@media (max-width: 720px)" in css)
+check("workflow:logical-props", "margin-inline-end" in wf_css)
+check("workflow:mobile-touch-targets", "min-height:44px" in wf_css or
+      "min-height: 44px" in wf_css)
+
+failed = [name for name, ok, _ in results if not ok]
+for name, ok, detail in results:
+    print(("PASS " if ok else "FAIL ") + name + (" :: " + detail if detail else ""))
+print("TOTAL %d PASS %d FAIL" % (len(results) - len(failed), len(failed)))
+sys.exit(1 if failed else 0)

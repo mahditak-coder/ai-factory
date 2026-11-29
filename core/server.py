@@ -447,6 +447,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._api_requests_view(q)
             elif route == "/api/requests/view":
                 self._api_requests_view(q)
+            elif route == "/api/requests/execution/can":
+                self._api_requests_execution_can(q)
             elif route == "/api/tasks":
                 self._api_tasks_list(q)
             elif route == "/api/tasks/view":
@@ -587,6 +589,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._api_requests_approval_token()
             elif route == "/api/requests/approve":
                 self._api_requests_approve()
+            elif route == "/api/requests/execution/proposal":
+                self._api_requests_execution_proposal()
+            elif route == "/api/requests/execution/confirm":
+                self._api_requests_execution_confirm()
             elif route == "/api/tasks":
                 self._api_tasks_add()
             elif route == "/api/tasks/cancel":
@@ -663,6 +669,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._api_workflow_critique_run()
             elif route == "/api/workflow/critique/decide":
                 self._api_workflow_critique_decide()
+            elif route == "/api/workflow/critique/confirmation":
+                self._api_workflow_critique_confirmation()
             elif route == "/api/factory/deps":
                 self._api_factory_deps()
             elif route == "/api/factory/run":
@@ -1382,6 +1390,77 @@ class Handler(BaseHTTPRequestHandler):
             self._ri_error(exc)
             return
         self._json({"ok": True, "request": ri.save_view(rec)})
+
+    def _api_requests_execution_can(self, q: dict) -> None:
+        """READ-ONLY capability check; never consumes or authorizes."""
+        from core import panelauth, request_intelligence as ri
+        session = self._cookie(panelauth.SESSION_COOKIE)
+        actor = panelauth.principal_for_session(session) or ""
+        rec = ri.get(str(q.get("request_id") or ""))
+        plan = (rec or {}).get("plan") or {}
+        self._json({"ok": True, "decision": ri.can_execute(
+            str(q.get("request_id") or ""),
+            str(q.get("project") or ""), str(q.get("goal") or ""),
+            plan, "execute-bounded-plan", actor, session)})
+
+    def _api_requests_execution_proposal(self) -> None:
+        """Step 1 of the canonical one-shot execution authorization."""
+        from core import panelauth, request_intelligence as ri
+        data = self._read_json()
+        if data is None:
+            self._error(400, "invalid JSON body")
+            return
+        session = self._cookie(panelauth.SESSION_COOKIE)
+        actor = panelauth.principal_for_session(session)
+        if not actor:
+            self._error(401, "authenticated-session-required")
+            return
+        rid = str(data.get("request_id") or "")
+        rec = ri.get(rid)
+        if rec is None:
+            self._error(404, "request-not-found")
+            return
+        plan = rec.get("plan") or {}
+        try:
+            out = ri.propose_execution(
+                rid, actor, "execute-bounded-plan",
+                str(data.get("project") or rec.get("project") or ""),
+                str(data.get("goal") or rec.get("goal") or ""),
+                list(plan.get("steps") or []), session)
+        except (ri.RequestError, ri.RequestStoreError, ValueError) as exc:
+            self._ri_error(exc)
+            return
+        self._json({"ok": True, "proposal": out})
+
+    def _api_requests_execution_confirm(self) -> None:
+        """Step 2 of the canonical one-shot execution authorization."""
+        from core import panelauth, request_intelligence as ri
+        data = self._read_json()
+        if data is None:
+            self._error(400, "invalid JSON body")
+            return
+        session = self._cookie(panelauth.SESSION_COOKIE)
+        actor = panelauth.principal_for_session(session)
+        if not actor:
+            self._error(401, "authenticated-session-required")
+            return
+        rid = str(data.get("request_id") or "")
+        rec = ri.get(rid)
+        if rec is None:
+            self._error(404, "request-not-found")
+            return
+        plan = rec.get("plan") or {}
+        try:
+            out = ri.confirm_execution(
+                rid, str(data.get("token") or ""), actor,
+                "execute-bounded-plan",
+                str(data.get("project") or rec.get("project") or ""),
+                str(data.get("goal") or rec.get("goal") or ""),
+                list(plan.get("steps") or []), session)
+        except (ri.RequestError, ri.RequestStoreError, ValueError) as exc:
+            self._ri_error(exc)
+            return
+        self._json({"ok": True, "authorization": out})
 
     def _api_factory_plan_view(self, q: dict) -> None:
         from core import factory
@@ -2563,6 +2642,27 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json({"ok": True, "result": out})
 
+    def _api_workflow_critique_confirmation(self) -> None:
+        """Mint the exact bound one-shot token for a human review decision."""
+        from core import critique, panelauth
+        data = self._read_json()
+        if data is None:
+            self._error(400, "invalid JSON body")
+            return
+        session = self._cookie(panelauth.SESSION_COOKIE)
+        if not panelauth.principal_for_session(session):
+            self._error(401, "authenticated-session-required")
+            return
+        try:
+            out = critique.propose_decision_confirmation(
+                str(data.get("project") or ""),
+                str(data.get("stage") or ""),
+                str(data.get("review_id") or ""), session)
+        except critique.CritiqueError as exc:
+            self._error(409, str(exc)[:140])
+            return
+        self._json({"ok": True, "confirmation": out})
+
     def _api_workflow_events(self, q: dict) -> None:
         from core import workflow
         project = q.get("project", "")
@@ -2603,9 +2703,16 @@ class Handler(BaseHTTPRequestHandler):
         if not _Name.match(project):
             self._error(400, "پروژه نامعتبر")
             return
+        request_id = str(data.get("request_id") or "")
+        plan_hash = ""
+        if request_id:
+            from core import request_intelligence as ri
+            rec = ri.get(request_id)
+            plan_hash = str((rec or {}).get("plan", {}).get("hash") or "")
         self._workflow_result(workflow.create(
             project, str(data.get("product_type") or ""),
-            str(data.get("goal") or "")))
+            str(data.get("goal") or ""), request_id=request_id,
+            plan_hash=plan_hash))
 
     def _api_workflow_run(self) -> None:
         from core import workflow

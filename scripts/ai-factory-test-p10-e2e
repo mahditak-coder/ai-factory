@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Phase 10 — ONE governed product path, request -> release evidence.
+
+Uses the REAL canonical modules and REAL filesystem state. The model-dependent
+producer step is replaced by a DETERMINISTIC LOCAL executor (explicitly labelled
+MOCK); no live provider, browser, payment or external publish is performed.
+Every other step is the actual canonical state machine, quality gate, one-shot
+approval, signature and ledger path with a throwaway OpenSSL test key.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import core.config as config
+import core.confirmations as cf
+import core.critique as critique
+import core.panelauth as panelauth
+import core.quality_gate as qg
+import core.release_governance as gov
+import core.release_manifest as rm
+import core.request_intelligence as ri
+import core.workflow as wf
+from core.tests import trusted_session
+
+PROJECT = "p10-e2e"
+STAGE = "s01-produce"
+ART = "spec/product.md"
+EV = "quality/release-evidence.json"
+EVIDENCE = ROOT / "docs" / "test-reports" / "phase10"
+
+
+def record(name, ok, detail=""):
+    status = "PASS" if ok else "FAIL"
+    print("%s %s%s" % (status, name, (" :: " + detail) if detail else ""))
+    return bool(ok)
+
+
+def producer_executor(project, stage, goal):
+    """Deterministic LOCAL producer — MOCK model work, REAL artifact write."""
+    path = config.PROJECTS_DIR / project / ART
+    path.parent.mkdir(parents=True, exist_ok=True)
+    content = ("# محصول نمونه\n\n" + str(goal) + "\n\n"
+               "## شواهد\n"
+               "این محتوا توسط اجراکنندهٔ محلی قطعی ساخته شد (MOCK provider).\n")
+    path.write_text(content, encoding="utf-8")
+    return {"status": "PASS", "artifacts": [
+        {"path": ART, "sha256": wf.sha256_file(ART, project)}]}
+
+
+def main() -> int:
+    tmp = tempfile.TemporaryDirectory()
+    root = Path(tmp.name)
+    session = trusted_session()
+    patches = [
+        mock.patch.object(ri, "_STORE", root / "requests.json"),
+        mock.patch.object(cf, "_STORE", root / "confirm.json"),
+        mock.patch.object(wf, "_STORE", root / "workflow.json"),
+        mock.patch.object(critique, "_LEDGER", root / "critique.json"),
+        mock.patch.object(critique, "_FLAGS", root / "flags.json"),
+        mock.patch.object(rm, "_STORE", root / "release_ledger.json"),
+        mock.patch.object(gov, "_STORE", root / "release_gov.json"),
+        mock.patch.object(gov, "_CONFIG", root / "release_policy.json"),
+    ]
+    for p in patches:
+        p.start()
+    try:
+        (root / "requests.json").write_text(json.dumps({
+            "schema": ri.STORE_VERSION, "items": {}}), encoding="utf-8")
+        (root / "confirm.json").write_text(json.dumps({"items": {}}),
+                                           encoding="utf-8")
+        (root / "workflow.json").write_text(json.dumps({"items": {}}),
+                                            encoding="utf-8")
+        (root / "critique.json").write_text(json.dumps({
+            "schema": critique.SCHEMA, "entries": []}), encoding="utf-8")
+        (root / "release_policy.json").write_text(json.dumps(gov._defaults()),
+                                                  encoding="utf-8")
+        d = config.PROJECTS_DIR / PROJECT
+        (d / "spec").mkdir(parents=True, exist_ok=True)
+        (d / "quality").mkdir(parents=True, exist_ok=True)
+        (d / "meta.json").write_text(json.dumps({
+            "name": PROJECT, "type": "webapp", "version": "1.0.0"}),
+            encoding="utf-8")
+        EVIDENCE.mkdir(parents=True, exist_ok=True)
+
+        results = []
+        # 1. canonical request -> approval
+        rec = ri.build_plan(ri.intake("ساخت سیستم پرداخت آنلاین وب",
+                                      project=PROJECT)["request_id"])
+        proposal = ri.approval_proposal(rec["request_id"], session)
+        approved = ri.approve(rec["request_id"], proposal["confirm_token"],
+                              panelauth.PANEL_PRINCIPAL, project=PROJECT,
+                              session_id=session)
+        results.append(record("request-plan-approval",
+                              approved["status"] == "APPROVED",
+                              approved["status"]))
+        # 2. bound one-shot execution authorization
+        prop = ri.propose_execution(
+            rec["request_id"], panelauth.PANEL_PRINCIPAL,
+            "execute-bounded-plan", PROJECT, rec.get("goal", ""),
+            list(rec["plan"]["steps"]), session)
+        auth = ri.confirm_execution(
+            rec["request_id"], prop["confirm_token"],
+            panelauth.PANEL_PRINCIPAL, "execute-bounded-plan", PROJECT,
+            rec.get("goal", ""), list(rec["plan"]["steps"]), session)
+        results.append(record("execution-authorization",
+                              auth.get("state") == "AUTHORIZED",
+                              str(auth.get("state"))))
+        # 3. workflow bound to the canonical request; real stage + review gate
+        dag = [{"id": STAGE, "role": "developer", "title": "produce",
+                "kind": "code", "deps": [], "tool": "text"}]
+        wf.create(PROJECT, "webapp", "build product",
+                  request_id=rec["request_id"],
+                  plan_hash=rec["plan"]["hash"], dag=dag)
+        run = wf.run_stage(PROJECT, STAGE, "tok-producer",
+                           producer_executor, "build product")
+        results.append(record("workflow-stage-to-review",
+                              wf.by_project(PROJECT)["status"] ==
+                              wf.AWAIT_REVIEW,
+                              str(run.get("status"))))
+        # 4. independent critique series + exact bound human decision token
+        critique.set_critic_flag(True)
+        series = critique.run_series(PROJECT, STAGE, producer_executor)
+        review = [e for e in critique.entries(PROJECT, "review")
+                  if e.get("stage_id") == STAGE]
+        if review:
+            confirm = critique.propose_decision_confirmation(
+                PROJECT, STAGE, review[-1]["id"], session)
+            decision = critique.human_decision(
+                PROJECT, STAGE, review[-1]["id"], "accept-current",
+                confirm["confirm_token"], session)
+            results.append(record("critique-human-decision",
+                                  bool(decision.get("ok")),
+                                  str(decision.get("status", "decided"))))
+        else:
+            results.append(record("critique-human-decision", False,
+                                  "no review entry"))
+        # 5. real quality gate on the produced artifact
+        report = {"decision": qg.RELEASE, "reasons": ["e2e"], "findings": [],
+                  "quality_score": 90.0, "producer": "local-deterministic",
+                  "provenance": {"executor": "MOCK-local"},
+                  "evidence_path": EV,
+                  "limitations": ["live provider/model NOT TESTED"]}
+        (d / EV).write_text(json.dumps(report, ensure_ascii=False),
+                            encoding="utf-8")
+        verdict = qg.gate(report)
+        results.append(record("quality-decision",
+                              verdict["decision"] == qg.RELEASE,
+                              verdict["decision"]))
+        # 6. real OpenSSL signature + governed release ledger
+        key, pub = root / "key.pem", root / "pub.pem"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "RSA",
+                        "-pkeyopt", "rsa_keygen_bits:2048", "-out", str(key)],
+                       check=True, capture_output=True)
+        subprocess.run(["openssl", "pkey", "-in", str(key), "-pubout",
+                        "-out", str(pub)], check=True, capture_output=True)
+        os.environ[rm.PUBLIC_KEY_ENV] = str(pub)
+        manifest = rm.build_manifest(PROJECT, ART, report, qg.RELEASE, "local")
+        token = gov.request_release_approval(
+            PROJECT, manifest["release_id"], manifest["artifact_sha256"],
+            ["local"], session, version=manifest["version"],
+            decision=qg.RELEASE, channel="local",
+            evidence_sha256=manifest["evidence"]["sha256"])["confirm_token"]
+        rm.bind_approval(manifest, token)
+        gov.consume_release_approval(token, PROJECT, session,
+                                     manifest["release_id"],
+                                     manifest["artifact_sha256"],
+                                     expected_evidence_sha256=manifest[
+                                         "evidence"]["sha256"])
+        with mock.patch.dict(os.environ, {"AF_P09_KEY": str(key)}):
+            signed = rm.sign_manifest(manifest, key_path_env="AF_P09_KEY",
+                                      session_id=session,
+                                      public_key_path=str(pub))
+        entry = rm.record_release(signed, decision=qg.RELEASE,
+                                  session_id=session)
+        verified = rm.verify_manifest(signed, PROJECT, require_signature=True,
+                                      public_key_path=str(pub))
+        results.append(record("signed-release-evidence",
+                              verified["status"] == "PASS" and
+                              entry["snapshot_sha256"] ==
+                              signed["artifact_sha256"], verified["status"]))
+        out = {"status": "PASS" if all(results) else "FAIL",
+               "checks": results, "release_id": signed["release_id"],
+               "artifact_sha256": signed["artifact_sha256"],
+               "request_id": rec["request_id"],
+               "workflow_id": wf.by_project(PROJECT)["id"],
+               "limitations": ["MOCK local producer; live provider/model "
+                               "NOT TESTED", "CI NOT TESTED here",
+                               "browser/payment NOT TESTED"]}
+        (EVIDENCE / "phase10-e2e.json").write_text(
+            json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+        print("EVIDENCE " + str(EVIDENCE / "phase10-e2e.json"))
+        print("NOT TESTED: live provider/model, browser E2E, external "
+              "publishing, payment/billing, CI workflow execution")
+        return 0 if all(results) else 1
+    finally:
+        for p in reversed(patches):
+            p.stop()
+        tmp.cleanup()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

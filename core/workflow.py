@@ -176,7 +176,8 @@ def _critic_flag_enabled() -> bool:
 
 
 def create(project: str, product_type: str = "", goal: str = "",
-           dag: list[dict] | None = None) -> dict:
+           dag: list[dict] | None = None, request_id: str = "",
+           plan_hash: str = "") -> dict:
     with _LOCK, _store_lock():
         items = _load()
         for rec in items.values():
@@ -187,6 +188,10 @@ def create(project: str, product_type: str = "", goal: str = "",
         rec = {
             "id": wid, "project": project, "product_type": product_type,
             "goal": str(goal)[:1200], "dag": [dict(s) for s in dag],
+            # Phase 10: bind the canonical request/plan for end-to-end proof.
+            # Metadata only — workflow_roles.dag_for remains the sole DAG source.
+            "request_id": str(request_id or ""),
+            "plan_hash": str(plan_hash or ""),
             "critic_required": bool(
                 any(str(st.get("role")) == "independent-critic"
                     for st in (dag or []))),

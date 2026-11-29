@@ -1,0 +1,53 @@
+name: Phase 10 supported checks
+
+on:
+  push:
+    branches: [rebuild/phase-10-workspace-e2e]
+  pull_request:
+    branches: [rebuild/phase-10-workspace-e2e]
+
+# No secrets, no live provider/model, no browser, no payment.
+# Only deterministic local checks that run on a clean checkout.
+permissions:
+  contents: read
+
+jobs:
+  supported-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      AI_FACTORY_TEST_ROOT: ${{ runner.temp }}/af-phase10-tests
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Prepare isolated test root
+        run: mkdir -p "$AI_FACTORY_TEST_ROOT"
+      - name: Python regression suite
+        run: python3 -m unittest discover -s core/tests -p 'test_*.py'
+      - name: Panel JS behaviour
+        run: node core/tests/test_panel_js.mjs
+      - name: Workflow safe-DOM JS behaviour
+        run: node core/tests/test_phase07_workflow_js.mjs
+      - name: Workspace UI static checks
+        run: python3 scripts/ai-factory-test-workspace-ui
+      - name: Python compilation
+        run: python3 -m py_compile core/*.py core/tests/*.py
+      - name: Diff hygiene
+        run: git diff --check
+
+  not-tested:
+    runs-on: ubuntu-latest
+    steps:
+      # Explicit, honest CI record: these are NOT executed here.
+      - run: |
+          echo "NOT TESTED in CI: live provider/model calls"
+          echo "NOT TESTED in CI: browser/mobile device E2E"
+          echo "NOT TESTED in CI: external publishing"
+          echo "NOT TESTED in CI: payment/billing"
+          echo "NOT TESTED in CI: Termux/Android-only runtime probes"

@@ -330,8 +330,18 @@ footer { text-align: center; color: var(--wsmuted); font-size: .76rem; margin-to
 .ws-summary::after { content: "▾"; font-size: .8rem; margin-inline-start: auto; }
 details#cfgDetails:not([open]) .ws-summary::after { content: "▸"; }
 .ws-summary .muted { color: var(--wsmuted); font-weight: 400; font-size: .78rem; }
+.ws-actions { display:flex; flex-wrap:wrap; gap:.4rem; margin-block-start:.5rem; }
+.wsdc-btn { min-height:44px; padding:.45rem .8rem; border-radius:10px;
+  border:1px solid var(--wsline, #39405a); background:#202c42;
+  color:inherit; font-size:.85rem; }
+.wsdc-btn.approve { background:var(--wsaccent, #2f7cf6); color:#fff; }
+#dcActions input { min-height:44px; flex:1 1 12rem; padding:.45rem .6rem; }
+#riCard[hidden], #interactCard[hidden] { display:none; }
+
 @media (max-width: 720px) {
   .ws-main { display: flex; flex-direction: column; }
+  #riCard { order: 0; }
+  .wsdc-btn { min-height:48px; flex:1 1 100%; }
   #chatCard { order: 1; }
   #interactCard { order: 2; }
   #cfgCard { order: 3; }

@@ -1,0 +1,78 @@
+# Phase 10 — Workspace & End-to-End Evidence
+
+Branch: `rebuild/phase-10-workspace-e2e`. Accepted base: Phase 09
+`f9cc88147bf9f5d7ddbc2791e105d74d67033d73` (ancestry from Phase 08
+`037c365f56af2e43941b6733e53b8b161b0aee73` verified). Blueprint:
+`rebuild/blueprint-v1` = `61240a7f35fb49586e4d739d8f9228ee86bc025a`.
+Work performed in an isolated clone; the original `~/AI-Factory` was never
+modified (HEAD `3878db2…`, 151 uncommitted items, 0 remotes).
+
+## Phase 09 acceptance (entry gate)
+Phase 09 is recorded ACCEPTED at the exact accepted base commit per this
+mission's explicit acceptance instruction. All earlier "AWAITING INDEPENDENT
+ACCEPTANCE / NOT ACCEPTED" entries in canonical docs are preserved as history
+and explicitly superseded by the append-only acceptance block. No Phase 09
+source was modified in this phase commit.
+
+## What was implemented
+- Single canonical decision surface: `dashboard/decision-center.js` + `#dcActions`
+  in the Workspace. It reads only `/api/requests`, acts only via the canonical
+  one-shot APIs, renders explicit blockers/next actions, and hides the legacy
+  `#interactCard` by default. `?legacy=1` restores the previous surfaces
+  (documented feature-flag rollback). No parallel approval store.
+- Studio decision UX: the unusable free-text confirmation token field was
+  removed from `dashboard/workflow.js`; the UI now calls
+  `POST /api/workflow/critique/confirmation`, which mints the exact bound
+  one-shot token from canonical critique state via the new
+  `critique.propose_decision_confirmation()`.
+- Mobile/RTL: logical properties and 44/48px touch targets in
+  `dashboard/workflow.css`; sticky mobile action area; Persian labels replace
+  hardcoded English strings; Workspace decision card ordered first on mobile.
+- E2E glue (additive): `POST /api/requests/execution/proposal`,
+  `POST /api/requests/execution/confirm`, `GET /api/requests/execution/can`,
+  `POST /api/workflow/critique/confirmation`; `workflow.create()` now binds
+  `request_id`/`plan_hash` as metadata (DAG source unchanged). All new routes
+  stay behind the existing session+CSRF gate.
+- CI: `.github/workflows/phase10.yml` runs only secret-free checks; a separate
+  job explicitly prints NOT TESTED items. No secret, live provider or browser
+  job is defined.
+- Public onboarding: `README.md` stale "rebuild NOT STARTED" text replaced with
+  accurate localhost/RTL/feature-flag guidance.
+
+## Verification (exact commands, exit codes, logs)
+| Command | Result | Exit | Evidence |
+|---|---|---|---|
+| `python3 -m unittest core.tests.test_phase10_workspace_api -v` | 5/5 PASS | 0 | `p10-t5.log` |
+| `python3 scripts/ai-factory-test-workspace-ui` | 26/26 PASS | 0 | `p10-ui.log` |
+| `python3 scripts/ai-factory-test-p10-e2e` | 6/6 PASS | 0 | `p10-e2e2.log`, `docs/test-reports/phase10/phase10-e2e.json` (sha256 `7f4cee44…`) |
+| `python3 -m unittest discover -s core/tests -p 'test_*.py'` | **933/933 PASS** | 0 | `p10-full.log` (sha256 `2ad65e9d…`) |
+| `node core/tests/test_panel_js.mjs` | PASS (6/6) | 0 | console |
+| `node core/tests/test_phase07_workflow_js.mjs` | PASS (5/5) | 0 | console |
+| `node core/nodeserver_template/tests/server.test.js` | PASS (6/6) | 0 | console |
+| `python3 -m py_compile core/*.py core/tests/*.py` | PASS | 0 | console |
+| `git diff --check` | clean | 0 | console |
+
+Environment: Android aarch64, Linux 4.14.180-perf, Python 3.14.10,
+OpenSSL 3.6.5, Node v24.22.2; timestamp 2026-11-29T17:41:56Z.
+Evaluator: implementing agent. No CI workflow was executed locally; the CI
+file is added but its run result is **NOT TESTED**.
+
+## Honest limitations
+- The deterministic LOCAL producer in the E2E script is a **MOCK** model
+  step; live provider/model generation is **NOT TESTED**.
+- Browser/mobile device E2E, first-run onboarding through a real browser,
+  external publishing and payment/billing are **NOT TESTED**.
+- Advisory destination locks protect cooperating writers only; arbitrary
+  non-cooperating processes are not excluded (unchanged Phase 09 threat model).
+- No new ADR was silently resolved: ADR-014 and ADR-026 remain as previously
+  recorded.
+
+Phase 10 awaits independent review and final user acceptance. Phase 11 does
+not exist and was not started.
+
+## CI delivery note (append-only)
+`.github/workflows/phase10.yml` could not be pushed: the available GitHub token
+is refused when creating/updating workflow files without `workflow` scope. The
+exact workflow definition is therefore delivered as the tracked template
+`docs/rebuild/ci/phase10.yml.example` (identical content, no secrets). CI run
+result remains **NOT TESTED / BLOCKED by token scope**; no CI PASS is claimed.

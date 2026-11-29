@@ -103,18 +103,25 @@
       catch (e) { err(e.message); }
     };
     bar.appendChild(runBtn);
-    const token = el("input"); token.placeholder = "confirmation token";
-    const decideBtn = el("button", "", "ثبت تصمیم انسانی");
+    // No free-text token field: mint the exact bound one-shot token through
+    // the canonical decision path (no invented approval IDs in the UI).
+    const decideBtn = el("button", "approve", "تأیید تصمیم انسانی");
     decideBtn.type = "button";
     decideBtn.onclick = async () => {
-      try { err(""); await post("/api/workflow/critique/decide", { project,
-        stage: selected || (st && st.current_stage) || "",
-        review_id: (rows.filter((x) => x.kind === "review").pop() || {}).id || "",
-        option: "accept-current", confirm_token: token.value });
-        await loadState(); }
+      try {
+        err("");
+        const stage = selected || (st && st.current_stage) || "";
+        const reviewId = (rows.filter((x) => x.kind === "review").pop() || {}).id || "";
+        const issued = await post("/api/workflow/critique/confirmation", {
+          project, stage, review_id: reviewId });
+        await post("/api/workflow/critique/decide", { project, stage,
+          review_id: reviewId, option: "accept-current",
+          confirm_token: issued.confirmation.confirm_token });
+        await loadState();
+      }
       catch (e) { err(e.message); }
     };
-    bar.appendChild(token); bar.appendChild(decideBtn);
+    bar.appendChild(decideBtn);
     box.appendChild(bar);
   }
 
@@ -188,7 +195,7 @@
         const txt = (await r.text()).slice(0, 6000);
         box.appendChild(el("pre", "", txt));
       } catch (e) { box.appendChild(el("pre", "", "خواندن Artifact ممکن نشد")); }
-      const link = el("a", "", "open file ↗"); link.href = artifactUrl(rel);
+      const link = el("a", "", "مشاهدهٔ فایل ↗"); link.href = artifactUrl(rel);
       link.target = "_blank"; box.appendChild(link);
     }
     box.appendChild(el("div", "wf-sha", (art.kind || "") + " · " + rel + " · sha256 " +
