@@ -191,6 +191,41 @@ def _dest_lock_state() -> dict:
 
 
 @contextmanager
+def _acquire_lock_paths(lock_paths):
+    """Acquire lock files in globally sorted order with exact reentrancy.
+
+    Every increment (including nested/reentrant entries) is decremented exactly
+    once on exit. Exceptions during a multi-lock acquisition leave NO state or
+    descriptor behind: ExitStack unwinds already-held flocks/fds and the
+    finally block restores the per-thread counters.
+    """
+    state = _dest_lock_state()
+    touched = []
+    with ExitStack() as stack:
+        try:
+            for path in sorted(set(lock_paths)):
+                key = str(path)
+                if key in state:                 # reentrant: count only
+                    state[key] += 1
+                    touched.append(key)
+                    continue
+                path.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+                stack.callback(os.close, fd)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                stack.callback(_unlock_fd, fd)
+                state[key] = 1
+                touched.append(key)
+            yield sorted(set(lock_paths))
+        finally:
+            for key in reversed(touched):
+                if key in state:
+                    state[key] -= 1
+                    if state[key] <= 0:
+                        del state[key]
+
+
+@contextmanager
 def destination_locks(project: str, rel_paths: list[str]):
     """Advisory OS flock on the project AND every touched destination.
 
@@ -208,37 +243,14 @@ def destination_locks(project: str, rel_paths: list[str]):
     than being silently overwritten. It is NOT claimed that arbitrary external
     writers are excluded by the advisory lock alone.
     """
-    # The project-level lock is ALWAYS included, so the held lock set is
-    # independent of which destinations the ledger happens to name. This
-    # closes the lock-set/write-target mismatch during recovery.
     lock_paths = {_project_lock_path(project)}
     for rel in rel_paths or []:
         if not rel:
             continue
         lock_paths.add(_destination_lock_path(_contained_path(
             project, str(rel))))
-    state = _dest_lock_state()
-    newly_held = []
-    with ExitStack() as stack:
-        for path in sorted(lock_paths):
-            key = str(path)
-            if key in state:               # reentrant in this thread
-                state[key] += 1
-                continue
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
-            stack.callback(os.close, fd)
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            stack.callback(_unlock_fd, fd)
-            state[key] = 1
-            newly_held.append(key)
-        try:
-            yield sorted(lock_paths)
-        finally:
-            for key in newly_held:
-                state[key] -= 1
-                if state[key] == 0:
-                    del state[key]
+    with _acquire_lock_paths(lock_paths) as held:
+        yield held
 
 
 @contextmanager
@@ -248,29 +260,9 @@ def project_locks(projects):
     Prevents A->B / B->A rename deadlocks. Reentrant and advisory, like all
     destination locks; always acquired before any ledger/store lock.
     """
-    paths_ = sorted({_project_lock_path(str(p)) for p in (projects or [])})
-    state = _dest_lock_state()
-    newly = []
-    with ExitStack() as stack:
-        for path in paths_:
-            key = str(path)
-            if key in state:
-                state[key] += 1
-                continue
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
-            stack.callback(os.close, fd)
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            stack.callback(_unlock_fd, fd)
-            state[key] = 1
-            newly.append(key)
-        try:
-            yield paths_
-        finally:
-            for key in newly:
-                state[key] -= 1
-                if state[key] == 0:
-                    del state[key]
+    paths_ = [_project_lock_path(str(p)) for p in (projects or [])]
+    with _acquire_lock_paths(paths_) as held:
+        yield held
 
 
 @contextmanager

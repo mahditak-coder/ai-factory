@@ -340,6 +340,10 @@ def create_project(name: str, ptype: str, description: str) -> dict:
 
 def rename_project(old: str, new: str) -> dict:
     from core import release_manifest as _rm
+    # Deterministic pre-acquisition barrier for adversarial tests (no-op in
+    # production). Both directions can be parked here before either lock is
+    # taken, proving globally sorted acquisition cannot deadlock.
+    _rm._hook("before-rename")
     with _rm.project_locks([old, new]):
         old_dir = paths.project_dir(old)
         if not paths.project_name_valid(new):
