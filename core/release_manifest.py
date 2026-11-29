@@ -242,6 +242,38 @@ def destination_locks(project: str, rel_paths: list[str]):
 
 
 @contextmanager
+def project_locks(projects):
+    """Acquire several project locks in ONE globally sorted order.
+
+    Prevents A->B / B->A rename deadlocks. Reentrant and advisory, like all
+    destination locks; always acquired before any ledger/store lock.
+    """
+    paths_ = sorted({_project_lock_path(str(p)) for p in (projects or [])})
+    state = _dest_lock_state()
+    newly = []
+    with ExitStack() as stack:
+        for path in paths_:
+            key = str(path)
+            if key in state:
+                state[key] += 1
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+            stack.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            stack.callback(_unlock_fd, fd)
+            state[key] = 1
+            newly.append(key)
+        try:
+            yield paths_
+        finally:
+            for key in newly:
+                state[key] -= 1
+                if state[key] == 0:
+                    del state[key]
+
+
+@contextmanager
 def destination_lock(project: str, rel_path: str):
     """Convenience single-destination form of :func:`destination_locks`."""
     with destination_locks(project, [rel_path]) as locks:
@@ -796,8 +828,10 @@ def record_release(manifest: dict, *, decision: str, session_id: str,
             if (_sha(snap) != snap_manifest["artifact_sha256"] or
                     _sha(ev_snap) != ev_meta["sha256"]):
                 raise ReleaseError("snapshot-hash-mismatch")
-            entry["seq"] = len([r for r in data["releases"]
-                                if r.get("kind") == "release"]) + 1
+            entry["seq"] = 1 + len([r for r in data["releases"]
+                                    if r.get("kind") == "release" and
+                                    r.get("project") == entry["project"] and
+                                    r.get("channel") == entry["channel"]])
             for pending in data["pending"]:
                 if (pending.get("id") == entry["id"] and
                         pending.get("state") == "PENDING"):
@@ -846,15 +880,22 @@ def record_release(manifest: dict, *, decision: str, session_id: str,
 
 
 def _validate_chronology(data: dict, project: str = "") -> None:
-    """Append order == unique, dense, positive seq per project/channel."""
-    by_channel: dict[str, list[dict]] = {}
+    """ONE model: seq is a dense, positive, append-order index per
+    (project, channel). Multi-project/channel histories never share seqs.
+
+    The ledger's physical order MUST equal [1..N] inside every group, so
+    reordered, duplicated, missing, negative, altered or non-integer values
+    are all rejected without weakening manifest/signature validation.
+    """
+    groups: dict[tuple[str, str], list[dict]] = {}
     for row in data["releases"]:
         if row.get("kind") != "release":
             continue
-        if project and row.get("project") != project:
+        key = (str(row.get("project") or ""), str(row.get("channel") or ""))
+        groups.setdefault(key, []).append(row)
+    for (group_project, _channel), rows in groups.items():
+        if project and group_project != project:
             continue
-        by_channel.setdefault(str(row.get("channel") or ""), []).append(row)
-    for channel, rows in by_channel.items():
         seqs = []
         for row in rows:
             value = row.get("seq")
@@ -863,10 +904,8 @@ def _validate_chronology(data: dict, project: str = "") -> None:
             seqs.append(value)
         if len(set(seqs)) != len(seqs):
             raise ReleaseError("chronology-duplicate-seq")
-        if sorted(seqs) != list(range(1, len(seqs) + 1)):
+        if seqs != list(range(1, len(seqs) + 1)):
             raise ReleaseError("chronology-nonmonotonic-seq")
-        if seqs != sorted(seqs):
-            raise ReleaseError("chronology-reordered-seq")
 
 
 def verify_ledger_binding(entry: dict, project: str = "") -> None:

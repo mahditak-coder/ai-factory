@@ -89,7 +89,9 @@ class ConsolidatedGateTest(FinalGateTest):
                    scaffold.scaffold_ai_module, factory.rename_project,
                    factory.delete_project):
             with self.subTest(fn=fn.__name__):
-                self.assertIn("destination_lock", inspect.getsource(fn))
+                source = inspect.getsource(fn)
+                self.assertTrue("destination_lock" in source or
+                                "project_locks" in source, source[:200])
 
     def test_r5_nested_delivery_data_is_frozen(self):
         m = self._signed()

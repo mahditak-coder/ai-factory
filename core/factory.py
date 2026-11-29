@@ -340,7 +340,7 @@ def create_project(name: str, ptype: str, description: str) -> dict:
 
 def rename_project(old: str, new: str) -> dict:
     from core import release_manifest as _rm
-    with _rm.destination_locks(old, []), _rm.destination_locks(new, []):
+    with _rm.project_locks([old, new]):
         old_dir = paths.project_dir(old)
         if not paths.project_name_valid(new):
             raise ValueError("نام جدید نامعتبر است")

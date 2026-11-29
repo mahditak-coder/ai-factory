@@ -63,3 +63,11 @@ Phase 09 implemented on `rebuild/phase-09-release-governance` from accepted Phas
 - Verification: focused 77/77 + 13/13 + 37/37 PASS (127 total, exit 0, log sha256 `d9f707caf937be85f059a53e91320656bbe307f9426807df1a06cf9e07a7d211`), full Python 894/894 PASS (exit 0, log sha256 `db6479ef09b438dc28026b4599b27807975d0d3b6f0bd06db9d4b1225125119c`), JS 6/6 + 5/5 + 6/6 PASS, `py_compile` exit 0, `git diff --check` clean.
 - Environment: Android aarch64, Python 3.14.10, OpenSSL 3.6.5, Node v24.22.2; isolated clone; original `~/AI-Factory` untouched. Evaluator: implementing agent; NO independent CI workflow ran.
 - NOT TESTED: CI, external publishing, live provider/model, browser E2E, real payment/billing. Advisory locks do NOT protect against arbitrary non-cooperating processes.
+
+## R7 chronology + R4 lock-order correction — canonical Git pointers (append-only, 2026-11-30)
+- Code remediation commit (R4–R9 + R12, direct child of baseline `cd3d5768e89f2067a8baa0bf3dcfdf3e0fa4fefa`): `c8e373982b4eb1b38c6745bee50b90c9129670f6`.
+- Actual branch HEAD immediately before THIS mission (documentation-only pointer correction): `6726ac8206a82b37d50b6c0a531aae7d80e1acb0`. That pointer is now SUPERSEDED by this commit; it is preserved as history, not deleted.
+- Current branch HEAD after this commit: the tip of `rebuild/phase-09-release-governance` on GitHub. A commit cannot contain its own SHA, so the authoritative live pointer is: `git ls-remote https://github.com/mahditak-coder/ai-factory.git refs/heads/rebuild/phase-09-release-governance`. All earlier "latest commit" lines are historical/superseded by this block.
+- Phase status: AWAITING INDEPENDENT ACCEPTANCE — NOT ACCEPTED by the implementing agent. Accepted predecessor: Phase 08 `037c365f56af2e43941b6733e53b8b161b0aee73`. Phase 10 NOT AUTHORIZED / NOT STARTED.
+- Fixes: seq is now a dense append-order index per (project, channel); multi-project/channel histories no longer produce false chronology failures; multi-project lock acquisition is globally sorted to prevent A→B / B→A rename deadlocks; reentrancy and destination-before-ledger ordering preserved.
+- NOT TESTED: CI, external publishing, live provider/model, browser E2E, real payment/billing. Advisory locks do NOT protect against arbitrary non-cooperating processes. No independent CI workflow ran.
