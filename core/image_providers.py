@@ -202,6 +202,7 @@ def _sha(p: Path) -> str:
 def process(project: str, inputs: dict) -> ImageResult:
     """REAL, non-generative Pillow operations inside a governed project path."""
     from PIL import Image
+    from core import release_manifest as rm
     op = str(inputs.get("op") or "inspect")
     rel_in = str(inputs.get("path") or "")
     rel_out = str(inputs.get("output") or "")
@@ -210,7 +211,8 @@ def process(project: str, inputs: dict) -> ImageResult:
         return ImageResult.fail("source-not-found:" + rel_in, "FAIL")
     dst = paths.project_path(project, rel_out) if rel_out else None
     if dst and dst.parent and rel_out:
-        dst.parent.mkdir(parents=True, exist_ok=True)
+        with rm.destination_lock(project, rel_out):
+            dst.parent.mkdir(parents=True, exist_ok=True)
     with Image.open(src) as im0:
         im = im0.convert("RGBA")
     meta = {"op": op, "source": rel_in}
@@ -259,7 +261,8 @@ def process(project: str, inputs: dict) -> ImageResult:
         return ImageResult(status=AVAILABLE, ok=True, provider="local-pillow",
             model="Pillow", path=rel_in, width=out.width, height=out.height,
             evidence=meta, cost_note="local compute only; no paid API")
-    out.save(dst, format="PNG")
+    with rm.destination_lock(project, rel_out):
+        out.save(dst, format="PNG")
     return ImageResult(status=AVAILABLE, ok=True, provider="local-pillow",
         model="Pillow", path=rel_out, format="png", width=out.width,
         height=out.height, sha256=_sha(dst), evidence=meta,

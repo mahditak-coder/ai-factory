@@ -3163,8 +3163,10 @@ class Handler(BaseHTTPRequestHandler):
         if path.suffix.lower() not in TEXT_EXTENSIONS:
             self._error(403, "file type not allowed for editing")
             return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
+        from core import release_manifest as rm
+        with rm.destination_lock(project, rel):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
         log.info("file written: %s/%s", project, rel)
         self._json({"ok": True, "saved": rel})
 
@@ -3193,8 +3195,10 @@ class Handler(BaseHTTPRequestHandler):
         if dst.exists():
             self._error(409, "فایلی با نام مقصد از قبل وجود دارد")
             return
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        src.rename(dst)
+        from core import release_manifest as rm
+        with rm.destination_locks(project, [src_rel, dst_rel]):
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            src.rename(dst)
         log.info("file renamed: %s: %s -> %s", project, src_rel, dst_rel)
         self._json({"ok": True, "renamed": dst_rel, "from": src_rel})
 
@@ -3206,7 +3210,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not path.is_file():
             raise FileNotFoundError("file not found")
-        path.unlink()
+        from core import release_manifest as rm
+        with rm.destination_lock(str(q.get("project", "")),
+                                 str(q.get("path", ""))):
+            path.unlink()
         log.info("file deleted: %s/%s", q.get("project"), q.get("path"))
         self._json({"ok": True, "deleted": q.get("path"), "project": q.get("project")})
 

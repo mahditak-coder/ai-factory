@@ -118,12 +118,15 @@ class ToolRegistry:
 
         def write_file(project, inputs, timeout_s=None, cancel_event=None):
             import hashlib
-            from core import paths
+            from core import paths, release_manifest
             rel = inputs["path"]
             p = paths.project_path(project, rel)
-            p.parent.mkdir(parents=True, exist_ok=True)
-            blob = str(inputs["content"]).encode("utf-8")
-            p.write_bytes(blob)
+            # R4: all cooperating application writers use the SAME
+            # destination/project lock protocol as rollback and recovery.
+            with release_manifest.destination_lock(project, rel):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                blob = str(inputs["content"]).encode("utf-8")
+                p.write_bytes(blob)
             return {"path": rel, "size": len(blob),
                     "sha256": hashlib.sha256(blob).hexdigest()}
 
@@ -163,10 +166,9 @@ class ToolRegistry:
         def generate_wav(project, inputs, timeout_s=None, cancel_event=None):
             """REAL PCM WAV synthesis with the standard library (no mock)."""
             import hashlib, math, struct, wave
-            from core import paths
+            from core import paths, release_manifest
             rel = str(inputs["path"])
             p = paths.project_path(project, rel)
-            p.parent.mkdir(parents=True, exist_ok=True)
             freq = max(80.0, min(2400.0, float(inputs.get("freq_hz") or 440)))
             dur = max(0.1, min(20.0, float(inputs.get("duration_ms") or 1200) / 1000.0))
             vol = max(0.01, min(0.5, float(inputs.get("volume") or 0.15)))
@@ -175,11 +177,13 @@ class ToolRegistry:
             for i in range(int(rate * dur)):
                 pcm += struct.pack("<h", int(32767 * vol *
                                              math.sin(2 * math.pi * freq * i / rate)))
-            with wave.open(str(p), "wb") as w:
-                w.setnchannels(1)
-                w.setsampwidth(2)
-                w.setframerate(rate)
-                w.writeframes(bytes(pcm))
+            with release_manifest.destination_lock(project, rel):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                with wave.open(str(p), "wb") as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(rate)
+                    w.writeframes(bytes(pcm))
             return {"path": rel, "size": p.stat().st_size,
                     "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
                     "freq_hz": freq, "duration_ms": int(dur * 1000),

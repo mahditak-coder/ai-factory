@@ -146,8 +146,10 @@ def read_meta(project_dir: Path) -> dict:
 
 
 def write_meta(project_dir: Path, meta: dict) -> None:
-    _meta_path(project_dir).write_text(
-        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    from core import release_manifest as rm
+    with rm.destination_lock(project_dir.name, "meta.json"):
+        _meta_path(project_dir).write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 # P7-0 — explicit generation-session registry. Every generate() call owns a
@@ -194,20 +196,22 @@ def _session_in_project(project: str, sid: str) -> bool:
 def append_history(project: str, action: str, detail: str) -> None:
     """Append-only change log inside the project's .factory (P7-0: locked)."""
     try:
-        d = paths.project_dir(project) / ".factory"
-        d.mkdir(exist_ok=True)
-        hp = d / "history.json"
-        with _history_lock:
-            try:
-                entries = json.loads(hp.read_text(encoding="utf-8"))
-                if not isinstance(entries, list):
+        from core import release_manifest as rm
+        with rm.destination_lock(project, ".factory/history.json"):
+            d = paths.project_dir(project) / ".factory"
+            d.mkdir(exist_ok=True)
+            hp = d / "history.json"
+            with _history_lock:
+                try:
+                    entries = json.loads(hp.read_text(encoding="utf-8"))
+                    if not isinstance(entries, list):
+                        entries = []
+                except (OSError, ValueError):
                     entries = []
-            except (OSError, ValueError):
-                entries = []
-            entries.append({"ts": datetime.now().isoformat(timespec="seconds"),
-                            "action": action, "detail": detail[:2000]})
-            hp.write_text(json.dumps(entries, ensure_ascii=False, indent=1),
-                          encoding="utf-8")
+                entries.append({"ts": datetime.now().isoformat(timespec="seconds"),
+                                "action": action, "detail": detail[:2000]})
+                hp.write_text(json.dumps(entries, ensure_ascii=False, indent=1),
+                              encoding="utf-8")
     except (OSError, PermissionError) as exc:
         log.error("history append failed for %s: %s", project, exc)
 

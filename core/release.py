@@ -87,27 +87,29 @@ def set_version(project: str, version: str) -> dict:
     # حتی اگر نسخهٔ فعلی دستی خراب باشد، تنظیمِ نسخهٔ درست باید ممکن باشد
     if old == version:
         return {"project": project, "version": version, "changed": False}
-    meta["version"] = version
-    meta["modified"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-    tmp = mp.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=1),
-                   encoding="utf-8")
-    tmp.replace(mp)
-    # AF-13 — سازگاری نسخه در تمام اجزای بسته: package.json پروژهٔ node هم
-    # هم‌زمان به‌روزرسانی می‌شود تا با meta.json/release.json یکسان بماند.
-    pkgp = d / "package.json"
-    if pkgp.is_file():
-        try:
-            pkg = json.loads(pkgp.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pkg = None
-        if isinstance(pkg, dict):
-            if pkg.get("version") != version:
-                pkg["version"] = version
-                ptmp = pkgp.with_suffix(".json.tmp")
-                ptmp.write_text(json.dumps(pkg, ensure_ascii=False, indent=1)
-                                + "\n", encoding="utf-8")
-                ptmp.replace(pkgp)
+    from core import release_manifest as rm
+    with rm.destination_locks(project, ["meta.json", "package.json"]):
+        meta["version"] = version
+        meta["modified"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        tmp = mp.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=1),
+                       encoding="utf-8")
+        tmp.replace(mp)
+        # AF-13 — سازگاری نسخه در تمام اجزای بسته: package.json پروژهٔ node هم
+        # هم‌زمان به‌روزرسانی می‌شود تا با meta.json/release.json یکسان بماند.
+        pkgp = d / "package.json"
+        if pkgp.is_file():
+            try:
+                pkg = json.loads(pkgp.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pkg = None
+            if isinstance(pkg, dict):
+                if pkg.get("version") != version:
+                    pkg["version"] = version
+                    ptmp = pkgp.with_suffix(".json.tmp")
+                    ptmp.write_text(json.dumps(pkg, ensure_ascii=False, indent=1)
+                                    + "\n", encoding="utf-8")
+                    ptmp.replace(pkgp)
     from core import factory
     factory.append_history(project, "version-set",
                            "%s → %s" % (old, version))

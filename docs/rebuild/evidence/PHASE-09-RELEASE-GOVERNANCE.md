@@ -247,3 +247,49 @@ path is stable and reentrant. `test_50`–`test_75` (R1/R2/R3) remain intact.
   `os.replace()` is documented, not claimed as protected.
 
 Phase 09 still awaits independent acceptance. Phase 10 was not started.
+
+## Full-scope final remediation R4–R12 (append-only, 2026-11-29T07:49:51Z)
+
+Latest commit: `5942a5c4e327c3992b2493b51c5e8757f77b08df` on `rebuild/phase-09-release-governance`; direct
+parent `f3a1ee3df8d84910629578824d846b927f5252ab`. Accepted predecessor: Phase
+08 `037c365f56af2e43941b6733e53b8b161b0aee73`. Status: AWAITING INDEPENDENT
+ACCEPTANCE — NOT ACCEPTED by the implementing agent.
+
+| Finding | Status | Implementation / evidence |
+|---|---|---|
+| R4 | PASS | Audited all application writers under `projects/`; added the shared advisory destination/project lock to `tool_registry.write_file`/`generate_wav`, `image_assets`, `image_providers`, `visual_review`, `research_product`, `release.set_version`, `factory.write_meta`/`append_history`, `autofix._rollback`, `server` file APIs, `production_assets.migrate`/`rollback`, `critique` writers. Reentrant per thread; all destination locks are acquired BEFORE store/ledger locks. Deterministic barriers added exactly at `rollback-before-replace` and `recovery-before-replace`; uncooperative mutation there yields CONFLICT with bytes preserved. |
+| R5 | PASS | `record_release` deep-copies the caller manifest immediately, detects any caller mutation at `release-lock-acquired`, and re-verifies schema/integrity/signature/approval/paths/hashes under the final ledger critical section. Ledger entry and embedded manifest use only that immutable copy. |
+| R6 | PASS | `verify_ledger_binding()` compares release id, project, channel, version, artifact path/hash and evidence identity/hash on every record read and rollback resolution, re-verifies the detached signature, and rejects cross-project/transplanted/duplicated metadata. |
+| R7 | PASS | `current_id` must be an existing verified release on the requested project+channel AND the latest eligible one; the target is exactly its immediate predecessor. Unknown, stale, cross-project and cross-channel ids are rejected. |
+| R8 | PASS | `claim_delivery` recomputes the canonical key from the record, binds to a verified release and authorized channel, validates containment, ignores arbitrary supplied keys, and rejects forged/nonexistent fields. |
+| R9 | PASS | Consumption re-reads per-release/daily limits, actual spend, all other active reservations and current channel cost+source inside the governance lock; failures cancel the reservation, burn the one-shot approval consistently, and record no usage. |
+| R10 | PASS | Recovery now records `NOT_APPLIED` (safe abort), `REVERSED` (rollback reversal) or `CONFLICT` explicitly; only `REVERSED` consumes one-shot semantics. Crash boundaries before restore, after restore, during recovery and after recovery write are tested. |
+| R11 | PASS | Tracked public template `config/store_requirements.public.json` with `schema: af-store-requirements-1.0`, version, sanitized stores; `release_center.store_requirements()` falls back to it; no secrets/tokens/keys/user data/machine paths. `data/` stays gitignored; documented replacement of the literal `data/store_requirements.json` path is explicit. |
+| R12 | PASS | `CURRENT-STATE.md`, `CONTINUE-HERE.md`, `REBUILD-ROADMAP.md`, `CHANGELOG.md` and this evidence file carry the same latest commit/status block, append-only. |
+
+### Exact verification evidence
+| Command | Result | Exit | Log (sha256) |
+|---|---|---|---|
+| `AI_FACTORY_TEST_ROOT=… python3 -m unittest core.tests.test_phase09_release_governance -v` | 77/77 PASS | 0 | `p9g-t8.log` `cf4697d215a6b27ddea0700547a54b97b0319b7a7310731a5b0b06651c57990a` |
+| `AI_FACTORY_TEST_ROOT=… python3 -m unittest core.tests.test_phase09_final_gate -v` | 13/13 PASS | 0 | `p9g-t6.log` `d66345eef0588521cb10a936468d8f958ffce2efadba0fc43c32df45b4f3f8ea` |
+| `AI_FACTORY_TEST_ROOT=… python3 -m unittest discover -s core/tests -p 'test_*.py'` | 857/857 PASS | 0 | `p9g-full2.log` `87657d9569ea72ff619a94b6fe5346716679e1cba44b71f8016250080edfaed6` |
+| `node core/tests/test_panel_js.mjs` | PASS (6/6) | 0 | console |
+| `node core/tests/test_phase07_workflow_js.mjs` | PASS (5/5) | 0 | console |
+| `node core/nodeserver_template/tests/server.test.js` | PASS (6/6) | 0 | console |
+| `python3 -m py_compile core/*.py core/tests/*.py` | PASS | 0 | console |
+| `git diff --check` | clean | 0 | console |
+
+Environment: Android aarch64, Linux 4.14.180-perf, Python 3.14.10, OpenSSL
+3.6.5, Node v24.22.2; isolated clone at
+`/data/data/com.termux/files/usr/tmp/opencode/ai-factory-phase09`; original
+`~/AI-Factory` untouched. Evaluator: implementing agent plus independent
+review subagent. Timestamp: 2026-11-29T07:49:51Z.
+
+NOT TESTED / BLOCKED: no CI workflow ran; no external publishing, live
+provider/model, browser E2E or billing/payment was performed. Advisory flock
+serializes only cooperating writers; arbitrary external processes are NOT
+excluded, and this platform has no safe conditional replacement, so those
+boundaries fail closed on detectable changes rather than claiming full
+protection.
+
+Phase 09 remains AWAITING INDEPENDENT ACCEPTANCE. Phase 10 was not started.

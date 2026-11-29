@@ -1,0 +1,37 @@
+{
+ "schema": "af-store-requirements-1.0",
+ "version": 1,
+ "note": "PUBLIC sanitized template only. No credentials, private keys, tokens, user data or machine-specific paths. Copy to data/store_requirements.json and edit locally at runtime; that runtime file is private and gitignored.",
+ "stores": {
+  "google-play": {
+   "min_target_sdk": 35,
+   "requires_aab": true,
+   "requires_signed": true,
+   "checklist": [
+    "Upload a signed Android App Bundle",
+    "Complete the store listing with public text only",
+    "Confirm target SDK meets the current store requirement"
+   ]
+  },
+  "bazaar": {
+   "min_target_sdk": 35,
+   "requires_aab": false,
+   "requires_signed": true,
+   "checklist": [
+    "Upload a signed APK",
+    "Review the public store listing",
+    "Confirm target SDK meets the current store requirement"
+   ]
+  },
+  "myket": {
+   "min_target_sdk": 35,
+   "requires_aab": false,
+   "requires_signed": true,
+   "checklist": [
+    "Upload a signed APK",
+    "Review the public store listing",
+    "Confirm target SDK meets the current store requirement"
+   ]
+  }
+ }
+}

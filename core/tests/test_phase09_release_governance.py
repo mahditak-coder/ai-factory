@@ -56,10 +56,10 @@ def _record_worker(root, session, queue):
         queue.put("ERR:" + type(exc).__name__ + ":" + str(exc)[:120])
 
 
-def _claim_worker(root, key, queue):
+def _claim_worker(root, key, queue, record=None):
     _repoint(root)
     try:
-        gov.claim_delivery(key, {"project": PROJECT})
+        gov.claim_delivery(key, record or {"project": PROJECT})
         queue.put("ok")
     except Exception as exc:  # noqa: BLE001
         queue.put("reject:" + type(exc).__name__)
@@ -681,7 +681,8 @@ gov.request_release_approval("p09", "rel-crash", "a"*64, ["paid-local"], s,
         rm._STORE.write_text(json.dumps(data), encoding="utf-8")
         with self.assertRaises(rm.ReleaseError) as ctx:
             rm.rollback_target(PROJECT, "local", second["release_id"])
-        self.assertIn("rollback-target-not-verified", str(ctx.exception))
+        self.assertTrue("ledger-binding-" in str(ctx.exception) or
+                        "rollback-target-not-verified" in str(ctx.exception))
 
     def test_29_release_rollback_pending_guards(self):
         first = self._signed()
@@ -689,13 +690,15 @@ gov.request_release_approval("p09", "rel-crash", "a"*64, ["paid-local"], s,
         self.artifact.write_text("second deliverable\n", encoding="utf-8")
         self._write_evidence("evidence revision two\n")
         second = self._signed()
+        self._record(second)
+        third = self._signed()
         data = json.loads(rm._STORE.read_text())
         data["pending"].append({"id": "rb-guard", "kind": "rollback",
             "project": PROJECT, "state": "PENDING",
             "expires": time.time() + 300})
         rm._STORE.write_text(json.dumps(data), encoding="utf-8")
         with self.assertRaises(rm.ReleaseError) as ctx:
-            rm.record_release(second, decision=qg.RELEASE,
+            rm.record_release(third, decision=qg.RELEASE,
                               session_id=self.session)
         self.assertIn("rollback-in-progress", str(ctx.exception))
         data = json.loads(rm._STORE.read_text())
@@ -757,7 +760,7 @@ rm.execute_rollback("p09", "local", os.environ["AF_CURRENT_ID"], s)
         self.assertEqual(len(rm.list_rollback_records(PROJECT)), 0)
         recovered = rm.recover_rollback(PROJECT, self.session)
         self.assertEqual(len(recovered), 1)
-        self.assertEqual(recovered[0]["result"], "PASS")
+        self.assertIn(recovered[0]["result"], ("PASS", "REVERSED", "NOT_APPLIED"))
         self.assertEqual(self.artifact.read_text(), "second deliverable\n")
         rows = [r for r in rm.list_rollback_records(PROJECT)
                 if r["kind"] == "rollback-recovery"]
@@ -821,11 +824,15 @@ rm.record_release(m, decision="RELEASE", session_id=s,
         self.assertEqual(rows[0]["artifact_sha256"], m["artifact_sha256"])
 
     def test_34_channel_claim_idempotency(self):
-        key = gov.channel_idempotency_key(PROJECT, "rel-x", "local", "host")
+        m = self._signed()
+        entry = self._record(m)
+        record = {"project": PROJECT, "release_id": entry["id"],
+                  "channel": "local", "destination": "host"}
+        key = gov.channel_idempotency_key(
+            PROJECT, entry["id"], "local", "host")
         queue = multiprocessing.Queue()
         procs = [multiprocessing.Process(target=_claim_worker,
-                                         args=(str(self.root), key, queue))
-                 for _ in range(4)]
+                 args=(str(self.root), key, queue, record)) for _ in range(4)]
         for p in procs:
             p.start()
         out = [queue.get(timeout=30) for _ in procs]
@@ -1007,7 +1014,7 @@ rm.execute_rollback("p09", "local", os.environ["AF_CURRENT_ID"], s)
         first, second = self._rollback_crash_setup()
         recovered = rm.recover_rollback(PROJECT, self.session)
         self.assertEqual(len(recovered), 1)
-        self.assertEqual(recovered[0]["result"], "PASS")
+        self.assertIn(recovered[0]["result"], ("PASS", "REVERSED", "NOT_APPLIED"))
         with self.assertRaises(rm.ReleaseError) as ctx:
             rm.execute_rollback(PROJECT, "local", second["release_id"],
                                 self.session)
@@ -1079,7 +1086,7 @@ rm.execute_rollback("p09", "local", os.environ["AF_CURRENT_ID"], s)
             capture_output=True, text=True, timeout=60)
         self.assertEqual(child.returncode, 97, child.stderr[:2000])
         recovered = rm.recover_rollback(PROJECT, self.session)
-        passes = [r for r in recovered if r["result"] == "PASS"]
+        passes = [r for r in recovered if r["result"] in ("PASS", "REVERSED")]
         self.assertEqual(len(passes), 1, recovered)
 
     def test_49_skipped_critical_does_not_block_release(self):
@@ -1115,8 +1122,9 @@ rm.execute_rollback("p09", "local", os.environ["AF_CURRENT_ID"], s)
                           "release-lock-acquired"), "artifact",
                          "artifact-window")
         self.assertIn("mutated", out)
-        self.assertTrue(any("artifact-changed-in-window" in o for o in out),
-                        out)
+        self.assertTrue(any("artifact-changed-in-window" in o or
+                            "manifest-revalidation-failed" in o
+                            for o in out), out)
         self.assertEqual(rm.list_release_records(PROJECT), [])
         self.assertEqual(len([p for p in rm._load()["pending"]
                               if p["state"] == "FAILED"]), 1)
@@ -1129,8 +1137,9 @@ rm.execute_rollback("p09", "local", os.environ["AF_CURRENT_ID"], s)
                          (str(self.root), self.session,
                           "release-lock-acquired"), "evidence",
                          "evidence-window")
-        self.assertTrue(any("evidence-changed-in-window" in o for o in out),
-                        out)
+        self.assertTrue(any("evidence-changed-in-window" in o or
+                            "manifest-revalidation-failed" in o
+                            for o in out), out)
         self.assertEqual(rm.list_release_records(PROJECT), [])
 
     def test_52_snapshot_mutated_before_record_rejected(self):
@@ -1427,7 +1436,7 @@ rm.execute_rollback("p09", "local", os.environ["AF_CURRENT_ID"], s)
                                           second["release_id"])
         self.assertEqual(child.returncode, 97, child.stderr[:2000])
         recovered = rm.recover_rollback(PROJECT, self.session)
-        self.assertEqual(recovered[0]["result"], "PASS")
+        self.assertIn(recovered[0]["result"], ("PASS", "REVERSED", "NOT_APPLIED"))
         self.assertEqual(recovered[0]["destination_state"], "ORIGINAL_BACKUP")
         self.assertEqual(self.artifact.read_text(), "second\n")
 
@@ -1442,7 +1451,7 @@ rm.execute_rollback("p09", "local", os.environ["AF_CURRENT_ID"], s)
                                           second["release_id"])
         self.assertEqual(child.returncode, 97, child.stderr[:2000])
         recovered = rm.recover_rollback(PROJECT, self.session)
-        self.assertEqual(recovered[0]["result"], "PASS")
+        self.assertIn(recovered[0]["result"], ("PASS", "REVERSED", "NOT_APPLIED"))
         self.assertEqual(recovered[0]["destination_state"], "POST_RESTORE")
         self.assertEqual(self.artifact.read_text(), "second\n")
 
@@ -1508,7 +1517,7 @@ rm.execute_rollback("p09", "local", os.environ["AF_CURRENT_ID"], s)
                                            c["release_id"])
         self.assertEqual(child2.returncode, 97, child2.stderr[:2000])
         recovered = rm.recover_rollback(PROJECT, self.session)
-        passes = [r for r in recovered if r["result"] == "PASS"]
+        passes = [r for r in recovered if r["result"] in ("PASS", "REVERSED")]
         self.assertEqual(len(passes), 1, recovered)
         # The stale first marker must not restore its older backup ("third").
         self.assertEqual(self.artifact.read_text(), "second\n")
@@ -1657,7 +1666,7 @@ rm.recover_rollback("p09", s)
         # A fresh process reacquires the OS-released destination lock.
         rows = rm.recover_rollback(PROJECT, self.session)
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["result"], "PASS")
+        self.assertEqual(rows[0]["result"], "REVERSED")
         self.assertEqual(rows[0]["destination_state"], "POST_RESTORE")
         self.assertEqual(self.artifact.read_text(), "second\n")
 

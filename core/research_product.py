@@ -592,7 +592,9 @@ def write_brief_artifact(brief_id: str) -> dict:
     d.mkdir(parents=True, exist_ok=True)
     path = d / ("brief-v%d.json" % rec["version"])
     text = json.dumps(rec, ensure_ascii=False, indent=1, sort_keys=True)
-    _atomic_write(path, text)
+    from core import release_manifest as rm
+    with rm.destination_lock(project, path.relative_to(base).as_posix()):
+        _atomic_write(path, text)
     sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
     return {"path": str(path.relative_to(config.PROJECT_ROOT)),
             "sha256": sha, "brief_id": brief_id, "version": rec["version"]}

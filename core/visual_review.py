@@ -114,28 +114,30 @@ def capture(project: str, url: str,
     if dst.suffix.lower() != ".png":
         return {"ok": False, "status": BLOCKED,
                 "reason": "screenshot-output-must-be-png"}
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    w = max(320, min(3840, int(width)))
-    h = max(240, min(2160, int(height)))
-    chromium = [browser["path"], "--headless", "--disable-gpu",
-                "--no-first-run", "--disable-extensions", "--hide-scrollbars",
-                "--disable-background-networking", "--disable-component-update",
-                "--disable-sync", "--disable-default-apps",
-                "--disable-domain-reliability", "--no-proxy-server",
-                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost",
-                "--window-size=%d,%d" % (w, h), "--screenshot=" + str(dst),
-                target]
-    cmd = [iso["path"], "-n"] + chromium
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
-                              shell=False, env=boundary.clean_env())
-    except (OSError, subprocess.SubprocessError) as exc:
-        return {"ok": False, "status": BLOCKED,
-                "reason": "browser-execution-failed:%s" % type(exc).__name__}
-    if proc.returncode != 0 or not dst.is_file():
-        return {"ok": False, "status": BLOCKED,
-                "reason": "browser-did-not-produce-screenshot",
-                "stderr": (proc.stderr or "")[:400]}
+    from core import release_manifest as rm
+    with rm.destination_lock(project, rel_out):
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        w = max(320, min(3840, int(width)))
+        h = max(240, min(2160, int(height)))
+        chromium = [browser["path"], "--headless", "--disable-gpu",
+                    "--no-first-run", "--disable-extensions", "--hide-scrollbars",
+                    "--disable-background-networking", "--disable-component-update",
+                    "--disable-sync", "--disable-default-apps",
+                    "--disable-domain-reliability", "--no-proxy-server",
+                    "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost",
+                    "--window-size=%d,%d" % (w, h), "--screenshot=" + str(dst),
+                    target]
+        cmd = [iso["path"], "-n"] + chromium
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+                                  shell=False, env=boundary.clean_env())
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"ok": False, "status": BLOCKED,
+                    "reason": "browser-execution-failed:%s" % type(exc).__name__}
+        if proc.returncode != 0 or not dst.is_file():
+            return {"ok": False, "status": BLOCKED,
+                    "reason": "browser-did-not-produce-screenshot",
+                    "stderr": (proc.stderr or "")[:400]}
     from core import image_assets
     try:
         info = image_assets.validate_png(dst.read_bytes())

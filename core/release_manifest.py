@@ -9,6 +9,7 @@ from the environment. No key bytes enter the repository, log or report.
 """
 from __future__ import annotations
 
+import copy
 import fcntl
 import hashlib
 import json
@@ -178,6 +179,17 @@ def _unlock_fd(fd: int) -> None:
         pass
 
 
+_DEST_LOCK_LOCAL = threading.local()
+
+
+def _dest_lock_state() -> dict:
+    state = getattr(_DEST_LOCK_LOCAL, "held", None)
+    if state is None:
+        state = {}
+        _DEST_LOCK_LOCAL.held = state
+    return state
+
+
 @contextmanager
 def destination_locks(project: str, rel_paths: list[str]):
     """Advisory OS flock on the project AND every touched destination.
@@ -205,14 +217,28 @@ def destination_locks(project: str, rel_paths: list[str]):
             continue
         lock_paths.add(_destination_lock_path(_contained_path(
             project, str(rel))))
+    state = _dest_lock_state()
+    newly_held = []
     with ExitStack() as stack:
         for path in sorted(lock_paths):
+            key = str(path)
+            if key in state:               # reentrant in this thread
+                state[key] += 1
+                continue
             path.parent.mkdir(parents=True, exist_ok=True)
             fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
             stack.callback(os.close, fd)
             fcntl.flock(fd, fcntl.LOCK_EX)
             stack.callback(_unlock_fd, fd)
-        yield sorted(lock_paths)
+            state[key] = 1
+            newly_held.append(key)
+        try:
+            yield sorted(lock_paths)
+        finally:
+            for key in newly_held:
+                state[key] -= 1
+                if state[key] == 0:
+                    del state[key]
 
 
 @contextmanager
@@ -670,22 +696,25 @@ def record_release(manifest: dict, *, decision: str, session_id: str,
         raise ReleaseError("only-release-decision-can-be-recorded")
     if not _valid_id(manifest.get("release_id")):
         raise ReleaseError("invalid-release-id")
-    verify = verify_manifest(manifest, manifest["project"],
+    initial_digest = _decision_fingerprint(manifest)
+    snap_manifest = copy.deepcopy(manifest)
+    project = snap_manifest["project"]
+    verify = verify_manifest(snap_manifest, project,
                              require_signature=True,
                              public_key_path=trusted_public_key_path())
     if verify["status"] != opstatus.PASS:
         raise ReleaseError("signed-manifest-required")
-    approval = _approval_for(manifest, session_id, actor)
-    entry = {"id": manifest["release_id"], "kind": "release",
-             "project": manifest["project"], "version": manifest["version"],
-             "artifact_path": manifest["artifact_path"],
-             "artifact_sha256": manifest["artifact_sha256"],
-             "channel": manifest["channel"], "decision": decision,
+    approval = _approval_for(snap_manifest, session_id, actor)
+    entry = {"id": snap_manifest["release_id"], "kind": "release",
+             "project": snap_manifest["project"], "version": snap_manifest["version"],
+             "artifact_path": snap_manifest["artifact_path"],
+             "artifact_sha256": snap_manifest["artifact_sha256"],
+             "channel": snap_manifest["channel"], "decision": decision,
              "actor": actor, "actor_trusted": True,
              "declared_actor": approval.get("actor", ""),
              "session_id": session_id, "approval_id": approval["token"],
-             "evidence": manifest["evidence"], "delivery": delivery or {},
-             "signature": manifest["signature"], "manifest": manifest,
+             "evidence": snap_manifest["evidence"], "delivery": delivery or {},
+             "signature": snap_manifest["signature"], "manifest": snap_manifest,
              "history": [{"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                           "action": "released", "actor": actor}]}
     _hook("release-verified")
@@ -705,17 +734,29 @@ def record_release(manifest: dict, *, decision: str, session_id: str,
             # exactly once, hash those very bytes, and require equality with
             # the signed manifest BEFORE any snapshot is written.
             artifact = _contained_path(entry["project"],
-                                       str(manifest["artifact_path"]))
+                                       str(snap_manifest["artifact_path"]))
             ev_file = _contained_path(entry["project"],
-                                      str(manifest["evidence"]["path"]))
+                                      str(snap_manifest["evidence"]["path"]))
             _hook("release-lock-acquired")
+            # R5: reject any caller-owned mutation since initial verify.
+            if (manifest != snap_manifest or
+                    _decision_fingerprint(manifest) != initial_digest):
+                raise ReleaseError("manifest-mutated-by-caller")
+            recheck = verify_manifest(
+                snap_manifest, project, require_signature=True,
+                public_key_path=trusted_public_key_path())
+            if recheck["status"] != opstatus.PASS:
+                raise ReleaseError("manifest-revalidation-failed")
+            if _approval_for(snap_manifest, session_id, actor)["token"] != \
+                    approval["token"]:
+                raise ReleaseError("approval-rebinding-failed")
             art_bytes = artifact.read_bytes()
             art_hash = _bytes_sha(art_bytes)
-            if art_hash != manifest["artifact_sha256"]:
+            if art_hash != snap_manifest["artifact_sha256"]:
                 raise ReleaseError("artifact-changed-in-window")
             ev_bytes = ev_file.read_bytes()
             ev_hash = _bytes_sha(ev_bytes)
-            ev_meta = manifest["evidence"]
+            ev_meta = snap_manifest["evidence"]
             if (ev_hash != ev_meta["sha256"] or
                     len(ev_bytes) != ev_meta["bytes"]):
                 raise ReleaseError("evidence-changed-in-window")
@@ -723,7 +764,7 @@ def record_release(manifest: dict, *, decision: str, session_id: str,
             _crash("before-snapshot")
             _atomic_write(snap, art_bytes)
             snap_hash = _sha(snap)
-            if snap_hash != art_hash or snap_hash != manifest["artifact_sha256"]:
+            if snap_hash != art_hash or snap_hash != snap_manifest["artifact_sha256"]:
                 raise ReleaseError("snapshot-hash-mismatch")
             # Evidence snapshot gets the same byte-for-byte consistency check.
             _atomic_write(ev_snap, ev_bytes)
@@ -740,7 +781,7 @@ def record_release(manifest: dict, *, decision: str, session_id: str,
             _hook("snapshot-recheck")
             # Final recheck immediately before the append: no successful
             # record may ever point at bytes that differ from the manifest.
-            if (_sha(snap) != manifest["artifact_sha256"] or
+            if (_sha(snap) != snap_manifest["artifact_sha256"] or
                     _sha(ev_snap) != ev_meta["sha256"]):
                 raise ReleaseError("snapshot-hash-mismatch")
             entry["seq"] = len(data["releases"]) + 1
@@ -756,7 +797,7 @@ def record_release(manifest: dict, *, decision: str, session_id: str,
             # Post-commit byte proof is the LAST operation before return: an
             # external writer that mutated either snapshot inside either
             # commit seam retracts the record.
-            if (_sha(snap) != manifest["artifact_sha256"] or
+            if (_sha(snap) != snap_manifest["artifact_sha256"] or
                     _sha(ev_snap) != ev_meta["sha256"]):
                 data["releases"] = [r for r in data["releases"]
                                     if r.get("id") != entry["id"]]
@@ -791,13 +832,48 @@ def record_release(manifest: dict, *, decision: str, session_id: str,
     return entry
 
 
+def verify_ledger_binding(entry: dict, project: str = "") -> None:
+    """Reject duplicated/transplanted ledger metadata (R6)."""
+    m = entry.get("manifest")
+    if not isinstance(m, dict) or m.get("schema") != SCHEMA:
+        raise ReleaseError("ledger-binding-manifest-invalid")
+    if entry.get("kind") not in ("release", "rollback", "rollback-recovery"):
+        raise ReleaseError("ledger-binding-kind-invalid")
+    if project and (entry.get("project") != project or m.get("project") !=
+                    project):
+        raise ReleaseError("ledger-binding-project-mismatch")
+    if m.get("project") != entry.get("project"):
+        raise ReleaseError("ledger-binding-project-mismatch")
+    if entry.get("kind") != "release":
+        return
+    pairs = {"id": "release_id", "channel": "channel", "version": "version",
+             "artifact_path": "artifact_path",
+             "artifact_sha256": "artifact_sha256"}
+    for ledger_key, manifest_key in pairs.items():
+        if entry.get(ledger_key) != m.get(manifest_key):
+            raise ReleaseError("ledger-binding-" + ledger_key)
+    ev, mev = entry.get("evidence") or {}, m.get("evidence") or {}
+    for key in ("path", "sha256", "bytes", "id", "revision"):
+        if ev.get(key) != mev.get(key):
+            raise ReleaseError("ledger-binding-evidence-" + key)
+    result = verify_manifest(
+        m, m["project"], require_signature=True,
+        public_key_path=trusted_public_key_path(),
+        check_current_artifact=False, check_current_evidence=False)
+    if result["status"] != opstatus.PASS:
+        raise ReleaseError("ledger-binding-unverified")
+
+
 def list_all_records(project: str = "") -> list[dict]:
     return [r for r in _load()["releases"]
             if not project or r.get("project") == project]
 
 
 def list_release_records(project: str = "") -> list[dict]:
-    return [r for r in list_all_records(project) if r.get("kind") == "release"]
+    rows = [r for r in list_all_records(project) if r.get("kind") == "release"]
+    for row in rows:
+        verify_ledger_binding(row, project)
+    return rows
 
 
 def list_rollback_records(project: str = "") -> list[dict]:
@@ -853,12 +929,23 @@ def _validate_target(target: dict, project: str) -> dict:
 
 
 def _resolve_target(rows: list[dict], channel: str, current_id: str) -> dict:
-    candidates = [r for r in rows
-                  if r.get("kind") == "release" and
-                  r.get("channel") == channel and r.get("id") != current_id]
-    if not candidates:
+    """R7: current must be the LATEST release; target its predecessor only."""
+    eligible = [r for r in rows if r.get("kind") == "release" and
+                r.get("channel") == channel]
+    if not eligible:
         raise ReleaseError("no-verified-rollback-target")
-    return sorted(candidates, key=lambda r: int(r.get("seq") or 0))[-1]
+    current = [r for r in eligible if r.get("id") == current_id]
+    if not current:
+        raise ReleaseError("rollback-current-not-found")
+    current_seq = int(current[0].get("seq") or 0)
+    latest_seq = max(int(r.get("seq") or 0) for r in eligible)
+    if current_seq != latest_seq:
+        raise ReleaseError("rollback-current-not-latest")
+    predecessors = [r for r in eligible
+                    if int(r.get("seq") or 0) < current_seq]
+    if not predecessors:
+        raise ReleaseError("no-verified-rollback-target")
+    return max(predecessors, key=lambda r: int(r.get("seq") or 0))
 
 
 def _target_from_data_locked(data: dict, project: str, channel: str,
@@ -866,21 +953,29 @@ def _target_from_data_locked(data: dict, project: str, channel: str,
     """Resolve the target FROM the canonical ledger held under our lock."""
     rows = [r for r in data["releases"]
             if not project or r.get("project") == project]
+    for row in rows:
+        if row.get("kind") == "release":
+            verify_ledger_binding(row, project)
     return _validate_target(_resolve_target(rows, channel, current_id),
                             project)
 
 
 def rollback_target(project: str, channel: str, current_id: str) -> dict:
     """READ-ONLY: resolve the previous VERIFIED, signed release."""
-    return _validate_target(
-        _resolve_target(list_release_records(project), channel, current_id),
-        project)
+    rows = list_all_records(project)
+    for row in rows:
+        if row.get("kind") == "release":
+            verify_ledger_binding(row, project)
+    return _validate_target(_resolve_target(rows, channel, current_id),
+                            project)
 
 
 def _rollback_done(data: dict, project: str = "", rollback_id: str = "") -> bool:
     """A PASS rollback or recovery finalizes this project's one-shot op."""
     for row in data["releases"]:
-        if row.get("result") != "PASS":
+        # A REVERSED recovery proves a rollback WAS applied before the crash;
+        # it still consumes the one-shot. NOT_APPLIED never does (R10).
+        if row.get("result") not in ("PASS", "REVERSED"):
             continue
         if project and row.get("project") != project:
             continue
@@ -1020,6 +1115,13 @@ def execute_rollback(project: str, channel: str, current_id: str,
                 if final_sha != backup_sha:
                     mark_conflict(final_sha, len(final_bytes),
                                   "content-changed-before-restore")
+                # Exact boundary: AFTER final validation, BEFORE replacement.
+                # A non-cooperating writer mutating here must lose nothing.
+                _hook("rollback-before-replace")
+                if (_file_identity(dest) != final_ident or
+                        _bytes_sha(dest.read_bytes()) != backup_sha):
+                    mark_conflict(_sha(dest), dest.stat().st_size,
+                                  "content-changed-at-replace-boundary")
                 _atomic_write(dest, snap_bytes)
                 _hook("rollback-restored-before-verify")
                 _crash("after-restore-before-verify")
@@ -1207,18 +1309,41 @@ def recover_rollback(project: str, session_id: str) -> list[dict]:
                             row["settled_at"] = time.strftime(
                                 "%Y-%m-%dT%H:%M:%S")
                             continue
+                        # Exact recovery boundary, after final validation.
+                        if _sha(dest) != target_sha:
+                            close(row, "CONFLICT", opstatus.BLOCKED,
+                                  "CONFLICT", observed_sha256=_sha(dest),
+                                  expected_backup_sha256=backup_sha,
+                                  expected_target_sha256=target_sha)
+                            row["state"] = "CONFLICT"
+                            row["settled_at"] = time.strftime(
+                                "%Y-%m-%dT%H:%M:%S")
+                            continue
+                        _hook("recovery-before-replace")
+                        if _sha(dest) != target_sha:
+                            close(row, "CONFLICT", opstatus.BLOCKED,
+                                  "CONFLICT", observed_sha256=_sha(dest),
+                                  expected_backup_sha256=backup_sha,
+                                  expected_target_sha256=target_sha)
+                            row["state"] = "CONFLICT"
+                            row["settled_at"] = time.strftime(
+                                "%Y-%m-%dT%H:%M:%S")
+                            continue
                         _atomic_write(dest, backup.read_bytes())
                         ok = _sha(dest) == backup_sha
-                        result = "PASS" if ok else "RESTORE_FAILED"
+                        # A reversal is NOT a successful rollback record.
+                        result = "REVERSED" if ok else "RESTORE_FAILED"
                         status = opstatus.PASS if ok else opstatus.BLOCKED
                     else:
                         result, status = "NO_BACKUP", opstatus.BLOCKED
                 elif dest_state == "ORIGINAL_BACKUP":
-                    result, status = "PASS", opstatus.PASS
+                    # Destination was never changed: safe abort, NOT success.
+                    result, status = "NOT_APPLIED", opstatus.PASS
                 close(row, result, status, dest_state, **evidence)
-                if result == "PASS":
+                if result == "REVERSED":
                     finalized = True
-                row["state"] = "RECOVERED" if result == "PASS" else "CONFLICT"
+                row["state"] = ("RECOVERED" if result in
+                                ("REVERSED", "NOT_APPLIED") else "CONFLICT")
                 row["settled_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
             if recovered:
                 _save(data)

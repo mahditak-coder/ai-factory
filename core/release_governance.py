@@ -330,6 +330,8 @@ def request_release_approval(project: str, release_id: str,
                "version": version, "decision": decision,
                "channel": channel or (channels[0] if channels else ""),
                "cost_usd": estimate["total_usd"], "actor": actor,
+               "cost_source": str((estimate.get("rows") or [{}])[0].get(
+                   "cost_source") or ""),
                "evidence_sha256": evidence_sha256,
                "release_fingerprint": fingerprint}
     with _LOCK, _governance_lock():
@@ -411,12 +413,26 @@ def consume_release_approval(token: str, project: str, session_id: str,
             raise GovernanceError("reservation-not-active")
         if row.get("fingerprint") != payload.get("release_fingerprint"):
             raise GovernanceError("reservation-fingerprint-mismatch")
-        # Re-validate the cost policy at consumption time; never spend against
-        # a policy that changed after the approval was issued.
-        current = estimate_release_cost(project, payload.get("channels") or [])
-        if (not current.get("ok") or
-                current["total_usd"] != float(payload.get("cost_usd") or 0)):
-            raise GovernanceError("policy-changed-at-consume")
+        # R9: re-read and enforce ALL current limits INSIDE this same critical
+        # section: per-release cap, daily cap, spent today, every other active
+        # reservation, and the current channel cost AND cost source.
+        try:
+            current = estimate_release_cost(project,
+                                            payload.get("channels") or [])
+            sources = [r.get("cost_source", "") for r in current.get("rows", [])]
+            if (not current.get("ok") or
+                    current["total_usd"] != float(payload.get("cost_usd") or 0) or
+                    not all(sources) or
+                    (payload.get("cost_source") and
+                     sources != [payload["cost_source"]])):
+                raise GovernanceError("policy-changed-at-consume")
+            _budget_check_locked(data, current, exclude_token=token)
+        except GovernanceError:
+            # Burned confirmation must not leave a stale RESERVED hold.
+            row["state"] = _CANCELLED
+            row["settled_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            _save(data)
+            raise
         row["state"] = _CONSUMED
         row["settled_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         data["usage"].append({
@@ -481,15 +497,47 @@ def channel_idempotency_key(project: str, release_id: str,
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
-def claim_delivery(key: str, record: dict) -> dict:
-    """One delivery claim per (project, release, channel, destination)."""
+def claim_delivery(key: str, record: dict, *, session_id: str = "") -> dict:
+    """One claim per canonical, verified delivery tuple (R8).
+
+    The caller-supplied ``key`` is NEVER trusted: the canonical key is recomputed
+    from the record and bound to an existing verified release on its authorized
+    channel. Two different supplied keys for one tuple cannot create two claims.
+    """
+    project = str((record or {}).get("project") or "")
+    release_id = str((record or {}).get("release_id") or "")
+    channel = str((record or {}).get("channel") or "")
+    destination = str((record or {}).get("destination") or "")
+    if not all((project, release_id, channel)):
+        raise GovernanceError("delivery-fields-required")
+    from core import release_manifest as rm
+    try:
+        release = rm.get_release_record(project, release_id)
+    except rm.ReleaseError as exc:
+        raise GovernanceError("delivery-release-not-verified") from exc
+    if release.get("channel") != channel or \
+            release.get("decision") != "RELEASE":
+        raise GovernanceError("delivery-channel-not-authorized")
+    try:
+        rm._contained_path(project, destination or str(
+            release["artifact_path"]))
+    except rm.ReleaseError as exc:
+        raise GovernanceError("delivery-destination-invalid") from exc
+    canonical = channel_idempotency_key(project, release_id, channel,
+                                        destination)
+    actor = panelauth.principal_for_session(session_id) if session_id else ""
+    if session_id and not actor:
+        raise GovernanceError("authenticated-session-required")
     with _LOCK, _governance_lock():
         data = _load()
-        if any(c.get("id") == key for c in data["claims"]):
+        if any(c.get("id") == canonical for c in data["claims"]):
             raise GovernanceError("delivery-already-claimed")
         row = dict(record)
-        row["id"] = key
-        row["at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        row.update({"id": canonical, "project": project,
+                    "release_id": release_id, "channel": channel,
+                    "destination": destination, "actor": actor,
+                    "supplied_key_ignored": str(key or ""),
+                    "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
         data["claims"].append(row)
         _save(data)
     return row

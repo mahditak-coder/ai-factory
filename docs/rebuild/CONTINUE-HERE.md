@@ -48,3 +48,10 @@ Phase 08 ACTIVE on `rebuild/phase-08-quality-security`; last accepted phase 07 a
 
 ## Current pointer (append-only, Phase 09)
 Phase 09 implemented on `rebuild/phase-09-release-governance` from accepted Phase 08 commit `037c365f…`; last accepted phase 08. Full core suite 784/784 PASS; Phase 09 focused 17/17 PASS. Evidence: `docs/rebuild/evidence/PHASE-09-RELEASE-GOVERNANCE.md`. Phase 09 awaits independent review; Phase 10 NOT authorized. Do not start Phase 10 without explicit user authorization.
+
+## Phase 09 full-scope final remediation — canonical status (append-only, 2026-11-29T07:49:51Z)
+- Latest Phase 09 commit: `5942a5c4e327c3992b2493b51c5e8757f77b08df` on `rebuild/phase-09-release-governance`; direct child of `f3a1ee3df8d84910629578824d846b927f5252ab`. Accepted predecessor: Phase 08 `037c365f56af2e43941b6733e53b8b161b0aee73`.
+- R4–R12 closed in ONE coherent change set (see `docs/rebuild/evidence/PHASE-09-RELEASE-GOVERNANCE.md`). Phase 09 STATUS: AWAITING INDEPENDENT ACCEPTANCE — NOT ACCEPTED by the implementing agent. Phase 10 NOT AUTHORIZED / NOT STARTED.
+- Verification: focused Phase 09 77/77 PASS (exit 0), final gate 13/13 PASS (exit 0), full Python 857/857 PASS (exit 0), JS 6/6 + 5/5 + 6/6 PASS, `py_compile` exit 0, `git diff --check` clean.
+- Environment: Android aarch64, Python 3.14.10, OpenSSL 3.6.5, Node v24.22.2; isolated clone; original `~/AI-Factory` untouched. Evaluator: implementing agent + independent review subagent (no CI workflow executed).
+- NOT TESTED: CI, external publishing, live provider/model, browser E2E, real billing/payment. Advisory locks do NOT exclude arbitrary non-cooperating processes; this platform lacks conditional replacement.

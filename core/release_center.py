@@ -122,11 +122,20 @@ def set_state(project: str, release_id: str, new_state: str,
         return rel
 
 
+PUBLIC_TEMPLATE_PATH = (Path(__file__).resolve().parents[1] / "config" /
+                        "store_requirements.public.json")
+
+
 def store_requirements() -> dict:
-    try:
-        return json.loads(STORE_REQUIREMENTS_PATH.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {"stores": {}, "note": "فایل الزامات موجود نیست"}
+    """Private runtime data first; tracked PUBLIC template as documented seed."""
+    for path in (STORE_REQUIREMENTS_PATH, PUBLIC_TEMPLATE_PATH):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("stores"), dict):
+                return data
+        except (OSError, ValueError):
+            continue
+    return {"stores": {}, "note": "فایل الزامات موجود نیست"}
 
 
 def save_store_requirements(data: dict) -> None:

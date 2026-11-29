@@ -196,15 +196,17 @@ def recover_crash(project: str) -> dict:
         if phase in ("artifact-create", "sidecar-write"):
             rel = str(data.get("path") or "")
             if rel:
-                target = paths.project_path(project, rel)
-                if not target.is_file() and data.get("content"):
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_text(data["content"], encoding="utf-8")
-                side = Path(str(target) + ".json")
-                if not side.is_file() and data.get("record"):
-                    side.write_text(json.dumps(data["record"],
-                                               ensure_ascii=False, indent=1),
-                                    encoding="utf-8")
+                from core import release_manifest as rm
+                with rm.destination_lock(project, rel):
+                    target = paths.project_path(project, rel)
+                    if not target.is_file() and data.get("content"):
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_text(data["content"], encoding="utf-8")
+                    side = Path(str(target) + ".json")
+                    if not side.is_file() and data.get("record"):
+                        side.write_text(json.dumps(data["record"],
+                                                   ensure_ascii=False, indent=1),
+                                        encoding="utf-8")
         elif phase == "verdict-ledger":
             verdict = data.get("verdict")
             if verdict and not any(e.get("id") == verdict.get("id")
@@ -282,8 +284,10 @@ def _decision_file_lock_for(path: Path):
 
 def immutable_artifact(project: str, rel_path: str, content: str,
                        meta: dict) -> dict:
-    with _artifact_lock(project, rel_path):
-        return _immutable_unlocked(project, rel_path, content, meta)
+    from core import release_manifest as rm
+    with rm.destination_lock(project, rel_path):
+        with _artifact_lock(project, rel_path):
+            return _immutable_unlocked(project, rel_path, content, meta)
 
 
 def _immutable_unlocked(project: str, rel_path: str, content: str,
@@ -1276,7 +1280,9 @@ def _revise_unlocked(project: str, stage_id: str, review_id: str,
         # The original artifact is immutable: restore its exact bytes even if
         # the Producer wrote to the canonical path.
         try:
-            source.write_bytes(original)
+            from core import release_manifest as rm
+            with rm.destination_lock(project, str(info["path"])):
+                source.write_bytes(original)
         except OSError as exc:
             raise CritiqueError("original-artifact-restore-failed") from exc
     try:

@@ -68,42 +68,44 @@ def _scope_report(before: dict, after: dict, targets: set) -> dict:
 def _rollback(d: Path, manifest: dict, snap_dir: Path) -> dict:
     """Restore the project to the exact snapshot state; verify byte-identity.
     Returns {"ok": bool, "restored": [...], "removed": [...], "error": ...}."""
-    restored, removed, problems = [], [], []
-    snap_root = snap_dir / "files"
-    # 1) delete files that did not exist before
-    for f in sorted(d.rglob("*")):
-        if not f.is_file():
-            continue
-        rel = f.relative_to(d).as_posix()
-        if rel.startswith(".factory/"):
-            continue
-        if rel not in manifest:
-            try:
-                f.unlink()
-                removed.append(rel)
-            except OSError as exc:
-                problems.append(f"delete {rel}: {exc}")
-    # 2) restore every pre-existing file byte-for-byte
-    for rel, want in manifest.items():
-        dst = d / rel
-        try:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            src = snap_root / rel
-            if not src.is_file():
-                problems.append(f"snapshot missing: {rel}")
+    from core import release_manifest as rm
+    with rm.destination_locks(d.name, []):
+        restored, removed, problems = [], [], []
+        snap_root = snap_dir / "files"
+        # 1) delete files that did not exist before
+        for f in sorted(d.rglob("*")):
+            if not f.is_file():
                 continue
-            data = src.read_bytes()
-            if not dst.exists() or \
-                    __import__("hashlib").sha256(dst.read_bytes()).hexdigest() != want:
-                dst.write_bytes(data)
-                restored.append(rel)
-        except OSError as exc:
-            problems.append(f"restore {rel}: {exc}")
-    # 3) verify
-    got = _manifest(d)
-    ok = got == manifest and not problems
-    return {"ok": ok, "restored": restored, "removed": removed,
-            "error": "; ".join(problems)[:300] or None}
+            rel = f.relative_to(d).as_posix()
+            if rel.startswith(".factory/"):
+                continue
+            if rel not in manifest:
+                try:
+                    f.unlink()
+                    removed.append(rel)
+                except OSError as exc:
+                    problems.append(f"delete {rel}: {exc}")
+        # 2) restore every pre-existing file byte-for-byte
+        for rel, want in manifest.items():
+            dst = d / rel
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                src = snap_root / rel
+                if not src.is_file():
+                    problems.append(f"snapshot missing: {rel}")
+                    continue
+                data = src.read_bytes()
+                if not dst.exists() or \
+                        __import__("hashlib").sha256(dst.read_bytes()).hexdigest() != want:
+                    dst.write_bytes(data)
+                    restored.append(rel)
+            except OSError as exc:
+                problems.append(f"restore {rel}: {exc}")
+        # 3) verify
+        got = _manifest(d)
+        ok = got == manifest and not problems
+        return {"ok": ok, "restored": restored, "removed": removed,
+                "error": "; ".join(problems)[:300] or None}
 
 
 def _save_report(d: Path, report: dict) -> None:

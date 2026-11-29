@@ -36,37 +36,39 @@ def save(project: str, rel_base: str, data: bytes, meta: dict) -> dict:
     base = paths.project_path(project, rel)              # path restriction
     version = 1
     candidate = base
-    candidate.parent.mkdir(parents=True, exist_ok=True)
-    while True:
-        try:
-            fd = os.open(str(candidate), os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                         0o600)
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(data)
-                fh.flush()
-                os.fsync(fh.fileno())
-            break
-        except FileExistsError:
-            version += 1
-            candidate = base.with_name(
-                "%s-v%d%s" % (base.stem, version, base.suffix))
-    record = {"schema": "af-image-asset-1.0", "project": project,
-              "path": candidate.relative_to(paths.project_dir(project)).as_posix(),
-              "version": version, "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-              "sha256": info["sha256"], "dimensions": [info["width"], info["height"]],
-              "mode": info["mode"], "bytes": info["bytes"], **meta}
-    sidecar = Path(str(candidate) + ".json")
-    if not sidecar.exists():
-        side_tmp = Path(str(sidecar) + "." + secrets.token_hex(6) + ".tmp")
-        try:
-            fd = os.open(str(side_tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                         0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(record, fh, ensure_ascii=False, indent=1)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(str(side_tmp), str(sidecar))
-        finally:
-            if side_tmp.exists():
-                side_tmp.unlink()
+    from core import release_manifest as rm
+    with rm.destination_lock(project, rel):
+        candidate.parent.mkdir(parents=True, exist_ok=True)
+        while True:
+            try:
+                fd = os.open(str(candidate), os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                             0o600)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                break
+            except FileExistsError:
+                version += 1
+                candidate = base.with_name(
+                    "%s-v%d%s" % (base.stem, version, base.suffix))
+        record = {"schema": "af-image-asset-1.0", "project": project,
+                  "path": candidate.relative_to(paths.project_dir(project)).as_posix(),
+                  "version": version, "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                  "sha256": info["sha256"], "dimensions": [info["width"], info["height"]],
+                  "mode": info["mode"], "bytes": info["bytes"], **meta}
+        sidecar = Path(str(candidate) + ".json")
+        if not sidecar.exists():
+            side_tmp = Path(str(sidecar) + "." + secrets.token_hex(6) + ".tmp")
+            try:
+                fd = os.open(str(side_tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                             0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(record, fh, ensure_ascii=False, indent=1)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(str(side_tmp), str(sidecar))
+            finally:
+                if side_tmp.exists():
+                    side_tmp.unlink()
     return record

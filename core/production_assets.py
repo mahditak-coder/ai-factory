@@ -320,41 +320,43 @@ def migrate(project: str, actor: str = "") -> dict:
                 candidates.append(Path(root) / name)
         if len(candidates) >= _MAX_SCAN:
             break
-    with _lock(_MIGRATIONS):
-        data = _load(_MIGRATIONS, MIGRATION_SCHEMA)
-        created: list[str] = []
-        backed_up: list[dict] = []
-        stamp = time.strftime("%Y%m%d%H%M%S")
-        mid = "asset-mig-%s-%s" % (stamp, secrets.token_hex(3))
-        for path in candidates[:_MAX_SCAN]:
-            side = _sidecar(path)
-            rel = side.relative_to(base).as_posix()
-            if side.exists():
-                continue  # already classified: idempotent, never overwritten
-            sha = sha256_file(path)
-            ready, classification, limits = classify(rel)
-            record_data = {"schema": SCHEMA, "project": project,
-                           "path": path.relative_to(base).as_posix(),
-                           "sha256": sha, "classification": classification,
-                           "production_ready": ready, "limits": limits,
-                           "migration_id": mid, "marked_at": stamp,
-                           "actor": str(actor)[:80],
-                           "note": "legacy asset preserved; explicitly "
-                                   "marked non-production"}
-            side.write_text(json.dumps(record_data, ensure_ascii=False,
-                                       indent=1), encoding="utf-8")
-            created.append(rel)
-        if not created:
-            # Idempotent no-op: do not pollute the versioned journal.
-            return {"ok": True, "migration_id": "", "changed": 0,
-                    "candidates": len(candidates),
-                    "originals_preserved": True, "reversible": True}
-        data["migrations"][mid] = {
-            "schema": MIGRATION_SCHEMA, "id": mid, "project": project,
-            "at": stamp, "actor": str(actor)[:80], "version": 1,
-            "created_sidecars": created, "restored_sidecars": backed_up,
-            "originals_preserved": True, "reversible": True}
-        _save(_MIGRATIONS, data)
+    from core import release_manifest as rm
+    with rm.destination_locks(project, []):
+        with _lock(_MIGRATIONS):
+            data = _load(_MIGRATIONS, MIGRATION_SCHEMA)
+            created: list[str] = []
+            backed_up: list[dict] = []
+            stamp = time.strftime("%Y%m%d%H%M%S")
+            mid = "asset-mig-%s-%s" % (stamp, secrets.token_hex(3))
+            for path in candidates[:_MAX_SCAN]:
+                side = _sidecar(path)
+                rel = side.relative_to(base).as_posix()
+                if side.exists():
+                    continue  # already classified: idempotent, never overwritten
+                sha = sha256_file(path)
+                ready, classification, limits = classify(rel)
+                record_data = {"schema": SCHEMA, "project": project,
+                               "path": path.relative_to(base).as_posix(),
+                               "sha256": sha, "classification": classification,
+                               "production_ready": ready, "limits": limits,
+                               "migration_id": mid, "marked_at": stamp,
+                               "actor": str(actor)[:80],
+                               "note": "legacy asset preserved; explicitly "
+                                       "marked non-production"}
+                side.write_text(json.dumps(record_data, ensure_ascii=False,
+                                           indent=1), encoding="utf-8")
+                created.append(rel)
+            if not created:
+                # Idempotent no-op: do not pollute the versioned journal.
+                return {"ok": True, "migration_id": "", "changed": 0,
+                        "candidates": len(candidates),
+                        "originals_preserved": True, "reversible": True}
+            data["migrations"][mid] = {
+                "schema": MIGRATION_SCHEMA, "id": mid, "project": project,
+                "at": stamp, "actor": str(actor)[:80], "version": 1,
+                "created_sidecars": created, "restored_sidecars": backed_up,
+                "originals_preserved": True, "reversible": True}
+            _save(_MIGRATIONS, data)
     return {"ok": True, "migration_id": mid, "changed": len(created),
             "candidates": len(candidates), "originals_preserved": True,
             "reversible": True}
@@ -362,30 +364,32 @@ def migrate(project: str, actor: str = "") -> dict:
 
 def rollback(project: str, migration_id: str = "") -> dict:
     """Restore the state before a migration; never touches original assets."""
-    with _lock(_MIGRATIONS):
-        data = _load(_MIGRATIONS, MIGRATION_SCHEMA)
-        ids = [migration_id] if migration_id else [
-            k for k, v in data["migrations"].items()
-            if v.get("project") == project]
-        removed = 0
-        for mid in ids:
-            entry = data["migrations"].get(mid)
-            if entry is None:
-                raise AssetStoreError("unknown-migration:" + str(mid)[:80])
-            if entry.get("project") != project:
-                raise AssetStoreError("migration-project-mismatch")
-            base = paths.project_dir(project)
-            for rel in entry.get("created_sidecars", []):
-                side = paths.project_path(project, rel)
-                if side.is_file():
-                    side.unlink()
-                    removed += 1
-            for item in entry.get("restored_sidecars", []):
-                side = paths.project_path(project, str(item.get("sidecar")))
-                backup = paths.project_path(project, str(item.get("backup")))
-                if backup.is_file():
-                    side.write_bytes(backup.read_bytes())
-            del data["migrations"][mid]
-        _save(_MIGRATIONS, data)
+    from core import release_manifest as rm
+    with rm.destination_locks(project, []):
+        with _lock(_MIGRATIONS):
+            data = _load(_MIGRATIONS, MIGRATION_SCHEMA)
+            ids = [migration_id] if migration_id else [
+                k for k, v in data["migrations"].items()
+                if v.get("project") == project]
+            removed = 0
+            for mid in ids:
+                entry = data["migrations"].get(mid)
+                if entry is None:
+                    raise AssetStoreError("unknown-migration:" + str(mid)[:80])
+                if entry.get("project") != project:
+                    raise AssetStoreError("migration-project-mismatch")
+                base = paths.project_dir(project)
+                for rel in entry.get("created_sidecars", []):
+                    side = paths.project_path(project, rel)
+                    if side.is_file():
+                        side.unlink()
+                        removed += 1
+                for item in entry.get("restored_sidecars", []):
+                    side = paths.project_path(project, str(item.get("sidecar")))
+                    backup = paths.project_path(project, str(item.get("backup")))
+                    if backup.is_file():
+                        side.write_bytes(backup.read_bytes())
+                del data["migrations"][mid]
+            _save(_MIGRATIONS, data)
     return {"ok": True, "removed_sidecars": removed,
             "originals_preserved": True}
