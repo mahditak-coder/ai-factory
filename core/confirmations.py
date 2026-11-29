@@ -15,6 +15,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -99,9 +100,16 @@ def _validate(v: dict, project: str, session_id: str,
 
 
 def create(project: str, action: str, payload: dict,
-           question_fa: str, session_id: str = "") -> dict:
-    """Register a pending decision (atomic under thread + process lock)."""
-    token = secrets.token_urlsafe(18)
+           question_fa: str, session_id: str = "", token: str = "") -> dict:
+    """Register a pending decision (atomic under thread + process lock).
+
+    An explicit ``token`` lets a caller persist a durable reservation FIRST and
+    bind the canonical one-shot approval to that exact handle atomically. With
+    no token the original server-generated behaviour is unchanged.
+    """
+    token = str(token or "") or secrets.token_urlsafe(18)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", token):
+        raise ConfirmError("invalid confirmation token", 400)
     with _LOCK, _confirm_lock():
         d = _load()
         items = d["items"]

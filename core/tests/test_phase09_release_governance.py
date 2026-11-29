@@ -1,10 +1,12 @@
-"""Phase 09 — real manifest, OpenSSL signing, gates, rollback and cost."""
+"""Phase 09 remediation — real manifest, signing, actor, budget and rollback."""
 import json
 import multiprocessing
 import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -13,25 +15,41 @@ import core.config as config
 import core.confirmations as confirmations
 import core.panelauth as panelauth
 import core.quality_gate as qg
-from core import boundary, release_governance as gov
+from core import release_governance as gov
 from core import release_manifest as rm
 from core.tests import trusted_session
 
 PROJECT = "p09"
 ART = "spec/deliverable.txt"
+EV = "quality/release-evidence.json"
 
 
-def _worker(root, env_extra, queue):
-    config.PROJECT_ROOT = Path(root)
-    config.PROJECTS_DIR = Path(root) / "projects"
-    rm._STORE = Path(root) / "data" / "release_ledger.json"
-    gov._STORE = Path(root) / "data" / "release_governance.json"
-    confirmations._STORE = Path(root) / "data" / "confirm.json"
-    os.environ.update(env_extra)
+def _repoint(root):
+    root = Path(root)
+    config.PROJECT_ROOT = root
+    config.PROJECTS_DIR = root / "projects"
+    confirmations._STORE = root / "data" / "confirm.json"
+    rm._STORE = root / "data" / "release_ledger.json"
+    gov._STORE = root / "data" / "release_governance.json"
+    gov._CONFIG = root / "config" / "release_policy.json"
+    os.environ[rm.PUBLIC_KEY_ENV] = str(root / "pub.pem")
+
+
+def _child_session(token=""):
+    """Install the SAME trusted principal inside a forkserver child."""
+    token = token or ("p09-child-" + str(os.getpid()) + str(time.time_ns()))
+    panelauth._sessions[token] = {"exp": time.time() + 86400,
+                                  "csrf": "child-csrf",
+                                  "created": time.time()}
+    return token
+
+
+def _record_worker(root, session, queue):
+    _repoint(root)
+    session = _child_session(session)
     try:
-        manifest = json.loads((Path(root) / "manifest.json").read_text())
-        rm.record_release(manifest, decision=qg.RELEASE,
-                          actor=panelauth.PANEL_PRINCIPAL,
+        m = json.loads((Path(root) / "manifest.json").read_text())
+        rm.record_release(m, decision=qg.RELEASE, session_id=session,
                           public_key_path=str(Path(root) / "pub.pem"))
         queue.put("ok")
     except Exception as exc:  # noqa: BLE001
@@ -39,9 +57,32 @@ def _worker(root, env_extra, queue):
 
 
 def _claim_worker(root, key, queue):
-    gov._STORE = Path(root) / "data" / "release_governance.json"
+    _repoint(root)
     try:
         gov.claim_delivery(key, {"project": PROJECT})
+        queue.put("ok")
+    except Exception as exc:  # noqa: BLE001
+        queue.put("reject:" + type(exc).__name__)
+
+
+def _budget_worker(root, release_id, session, queue):
+    _repoint(root)
+    session = _child_session(session)
+    try:
+        gov.request_release_approval(
+            PROJECT, release_id, "a" * 64, ["paid-local"], session,
+            version="1.0.0", decision=qg.RELEASE, channel="paid-local",
+            evidence_sha256="b" * 64)
+        queue.put("ok:" + release_id)
+    except Exception as exc:  # noqa: BLE001
+        queue.put("reject:" + type(exc).__name__)
+
+
+def _rollback_worker(root, session, current_id, queue):
+    _repoint(root)
+    session = _child_session(session)
+    try:
+        rm.execute_rollback(PROJECT, "local", current_id, session)
         queue.put("ok")
     except Exception as exc:  # noqa: BLE001
         queue.put("reject:" + type(exc).__name__)
@@ -51,21 +92,19 @@ class ReleaseGovernanceTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
         self.session = trusted_session()
-        config.PROJECT_ROOT = self.root
-        config.PROJECTS_DIR = self.root / "projects"
-        confirmations._STORE = self.root / "data" / "confirm.json"
-        rm._STORE = self.root / "data" / "release_ledger.json"
-        gov._STORE = self.root / "data" / "release_governance.json"
-        gov._CONFIG = self.root / "config" / "release_policy.json"
+        _repoint(self.root)
         gov._CONFIG.parent.mkdir(parents=True, exist_ok=True)
         gov._CONFIG.write_text(json.dumps(gov._defaults()), encoding="utf-8")
         d = self.root / "projects" / PROJECT
         (d / "spec").mkdir(parents=True, exist_ok=True)
+        (d / "quality").mkdir(parents=True, exist_ok=True)
         (d / "meta.json").write_text(json.dumps({
             "name": PROJECT, "type": "webapp", "version": "1.0.0"}),
             encoding="utf-8")
         self.artifact = d / ART
         self.artifact.write_text("real deliverable content\n", encoding="utf-8")
+        self.evidence = d / EV
+        self._write_evidence("evidence revision one\n")
         # Controlled throwaway signing key (never in repository).
         self.key = self.root / "key.pem"
         self.pub = self.root / "pub.pem"
@@ -75,47 +114,82 @@ class ReleaseGovernanceTest(unittest.TestCase):
         subprocess.run(["openssl", "pkey", "-in", str(self.key), "-pubout",
                         "-out", str(self.pub)], check=True, capture_output=True)
         self.env = dict(os.environ, AF_P09_KEY=str(self.key),
-                        AF_RELEASE_PUBLIC_KEY=str(self.pub))
-        os.environ[rm.PUBLIC_KEY_ENV] = str(self.pub)
+                        AF_RELEASE_PUBLIC_KEY=str(self.pub),
+                        PYTHONPATH=str(Path(__file__).resolve().parents[2]))
         self.report = self._report(qg.RELEASE)
 
     def tearDown(self):
         os.environ.pop(rm.PUBLIC_KEY_ENV, None)
+        os.environ.pop("AF_P09_GOV_CRASH_AT", None)
+
+    # ---------------------------------------------------------------- helpers
+    def _write_evidence(self, text):
+        self.evidence.write_text(text, encoding="utf-8")
 
     def _report(self, decision):
         return {"decision": decision, "reasons": ["test"],
                 "findings": [], "quality_score": 90.0,
                 "producer": "canonical", "provenance": {"tool": "test"},
-                "evidence_path": "quality/release-evidence.json"}
+                "evidence_path": EV}
 
-    def _approval(self, manifest):
-        return gov.request_release_approval(
-            PROJECT, manifest["release_id"],
-            manifest["artifact_sha256"], [manifest["channel"]],
-            self.session, version=manifest["version"],
-            decision=manifest["quality_decision"],
-            channel=manifest["channel"],
-            approval_id=manifest.get("approval_id", ""))["confirm_token"]
+    def _session(self, name):
+        token = "p09-session-" + name + "-" + str(time.time_ns())
+        panelauth._sessions[token] = {"exp": time.time() + 86400,
+                                      "csrf": "csrf", "created": time.time()}
+        return token
 
     def _manifest(self, decision=qg.RELEASE):
         return rm.build_manifest(PROJECT, ART, self._report(decision),
                                  decision, "local")
 
-    def _signed(self, decision=qg.RELEASE):
-        m = self._manifest(decision)
-        token = self._approval(m)
+    def _token(self, m, session=None):
+        return gov.request_release_approval(
+            PROJECT, m["release_id"], m["artifact_sha256"], [m["channel"]],
+            session or self.session, version=m["version"],
+            decision=m["quality_decision"], channel=m["channel"],
+            evidence_sha256=m["evidence"]["sha256"])["confirm_token"]
+
+    def _sign(self, m=None, session=None):
+        m = m or self._manifest()
+        token = self._token(m, session)
+        rm.bind_approval(m, token)
+        gov.consume_release_approval(
+            token, PROJECT, session or self.session, m["release_id"],
+            m["artifact_sha256"],
+            expected_evidence_sha256=m["evidence"]["sha256"])
         with mock.patch.dict(os.environ, {"AF_P09_KEY": str(self.key)}):
             return rm.sign_manifest(m, key_path_env="AF_P09_KEY",
-                                    confirm_token=token,
-                                    session_id=self.session,
+                                    session_id=session or self.session,
                                     public_key_path=str(self.pub))
 
-    # ------------------------------------------------------- manifest
+    def _record(self, m=None, session=None):
+        return rm.record_release(m or self._signed(),
+                                 decision=qg.RELEASE,
+                                 session_id=session or self.session,
+                                 public_key_path=str(self.pub))
+
+    def _signed(self, decision=qg.RELEASE):
+        return self._sign(self._manifest(decision))
+
+    def _policy(self, **changes):
+        cfg = json.loads(gov._CONFIG.read_text())
+        for key, value in changes.items():
+            if key == "paid_channel":
+                cfg["channels"]["paid-local"] = {"cost_usd": value,
+                    "cost_source": "operator-configured", "external": False}
+            else:
+                cfg["spending"][key] = value
+        gov._CONFIG.write_text(json.dumps(cfg), encoding="utf-8")
+
+    # ------------------------------------------------- manifest / F2 / F3
     def test_01_manifest_build_and_verify(self):
         m = self._manifest()
         result = rm.verify_manifest(m, PROJECT)
         self.assertEqual(result["status"], "PASS", result)
         self.assertEqual(m["artifact_sha256"], rm._sha(self.artifact))
+        ev = m["evidence"]
+        for key in ("path", "sha256", "bytes", "id", "revision"):
+            self.assertTrue(ev.get(key), ev)
 
     def test_02_artifact_byte_tamper_invalidates_manifest(self):
         m = self._manifest()
@@ -134,8 +208,77 @@ class ReleaseGovernanceTest(unittest.TestCase):
         self.assertTrue(any(c["name"] == "manifest-integrity" and
                             c["status"] != "PASS" for c in result["checks"]))
 
-    # -------------------------------------------------------- signing
-    def test_04_signature_valid_and_key_fail_closed(self):
+    def test_04_path_traversal_and_absolute_rejected(self):
+        outside = self.root / "outside.txt"
+        outside.write_text("escape\n", encoding="utf-8")
+        for rel in ("../outside.txt", "spec/../spec/../../outside.txt",
+                    str(outside)):
+            with self.subTest(rel=rel):
+                with self.assertRaises(rm.ReleaseError):
+                    rm.build_manifest(PROJECT, rel, self._report(qg.RELEASE),
+                                      qg.RELEASE, "local")
+        with self.assertRaises(rm.ReleaseError):
+            rm.build_manifest("../evil", ART, self._report(qg.RELEASE),
+                              qg.RELEASE, "local")
+
+    def test_05_symlink_escape_rejected(self):
+        outside = self.root / "outside.txt"
+        outside.write_text("escape\n", encoding="utf-8")
+        link = self.root / "projects" / PROJECT / "spec" / "escape.txt"
+        try:
+            link.symlink_to(outside)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable")
+        with self.assertRaises(rm.ReleaseError):
+            rm.build_manifest(PROJECT, "spec/escape.txt",
+                              self._report(qg.RELEASE), qg.RELEASE, "local")
+        m = self._manifest()
+        m["artifact_path"] = "spec/escape.txt"
+        result = rm.verify_manifest(m, PROJECT)
+        self.assertEqual(result["status"], "BLOCKED")
+        link.unlink()
+
+    def test_06_evidence_path_traversal_rejected(self):
+        report = self._report(qg.RELEASE)
+        report["evidence_path"] = "../../outside-evidence.json"
+        with self.assertRaises(rm.ReleaseError):
+            rm.build_manifest(PROJECT, ART, report, qg.RELEASE, "local")
+
+    def test_07_evidence_tamper_after_approval_rejected(self):
+        m = self._manifest()
+        self._token(m)
+        self._write_evidence("tampered before signing\n")
+        with self.assertRaises(rm.ReleaseError):
+            self._sign(m)
+        self.assertEqual(rm.verify_manifest(m, PROJECT)["status"], "BLOCKED")
+
+    def test_08_evidence_tamper_or_delete_after_signing_rejected(self):
+        m = self._signed()
+        result = rm.verify_manifest(m, PROJECT, require_signature=True,
+                                    public_key_path=str(self.pub))
+        self.assertEqual(result["status"], "PASS")
+        self._write_evidence("tampered after signing\n")
+        result = rm.verify_manifest(m, PROJECT, require_signature=True,
+                                    public_key_path=str(self.pub))
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertTrue(any(c["name"] == "evidence-content" and
+                            c["status"] != "PASS" for c in result["checks"]))
+        self.evidence.unlink()
+        self.assertEqual(rm.verify_manifest(m, PROJECT)["status"], "BLOCKED")
+
+    def test_09_evidence_revision_bound_to_approval(self):
+        m = self._manifest()
+        token = self._token(m)
+        with self.assertRaises(gov.GovernanceError) as ctx:
+            gov.consume_release_approval(
+                token, PROJECT, self.session, m["release_id"],
+                m["artifact_sha256"], expected_evidence_sha256="f" * 64)
+        self.assertIn("evidence-revision-mismatch", str(ctx.exception))
+        m["evidence"]["sha256"] = "f" * 64
+        self.assertEqual(rm.verify_manifest(m, PROJECT)["status"], "BLOCKED")
+
+    # ------------------------------------------------------------- signing
+    def test_10_signature_valid_and_key_fail_closed(self):
         m = self._signed()
         self.assertTrue(m["signature"]["verified"])
         self.assertTrue(rm.verify_signature(m, str(self.pub),
@@ -143,33 +286,45 @@ class ReleaseGovernanceTest(unittest.TestCase):
         self.assertFalse(rm.verify_signature(m, str(self.root / "missing"),
                                              m["signature"]["signature"]))
         other = self.root / "other.pem"
+        wrong_pub = self.root / "other.pub"
         subprocess.run(["openssl", "genpkey", "-algorithm", "RSA",
                         "-pkeyopt", "rsa_keygen_bits:2048", "-out", str(other)],
                        check=True, capture_output=True)
-        wrong_pub = self.root / "other.pub"
         subprocess.run(["openssl", "pkey", "-in", str(other), "-pubout",
                         "-out", str(wrong_pub)], check=True, capture_output=True)
         self.assertFalse(rm.verify_signature(m, str(wrong_pub),
                                              m["signature"]["signature"]))
 
-    def test_05_missing_key_fails_closed(self):
+    def test_11_missing_key_fails_closed(self):
         m = self._manifest()
-        token = self._approval(m)
         with mock.patch.dict(os.environ, {"AF_P09_KEY": str(
                 self.root / "absent.pem")}):
             with self.assertRaises(rm.ReleaseError) as ctx:
                 rm.sign_manifest(m, key_path_env="AF_P09_KEY",
-                                 confirm_token=token, session_id=self.session)
+                                 session_id=self.session)
         self.assertIn("signing-key-unavailable", str(ctx.exception))
 
-    def test_06_no_secret_in_manifest_or_signature(self):
+    def test_12_no_secret_in_manifest_or_signature(self):
         m = self._signed()
         blob = json.dumps(m) + m["signature"]["signature"]
         self.assertNotIn("BEGIN PRIVATE KEY", blob)
         self.assertNotIn("BEGIN RSA PRIVATE KEY", blob)
 
-    # --------------------------------------------------- decision gate
-    def test_07_critical_and_hold_never_release(self):
+    def test_13_self_asserted_verified_flag_cannot_bypass(self):
+        m = self._manifest()
+        m["signature"] = {"algorithm": "SHA256-RSA-PKCS1v15",
+                          "key_id": "forged", "signature": "deadbeef",
+                          "verified": True}
+        result = rm.verify_manifest(m, PROJECT, require_signature=True,
+                                    public_key_path=str(self.pub))
+        self.assertEqual(result["status"], "BLOCKED")
+        with self.assertRaises(rm.ReleaseError):
+            rm.record_release(m, decision=qg.RELEASE,
+                              session_id=self.session,
+                              public_key_path=str(self.pub))
+
+    # --------------------------------------------------- decision gate / F4
+    def test_14_critical_and_hold_never_release(self):
         for decision, expected in ((qg.BLOCK_RELEASE, qg.BLOCK_RELEASE),
                                    (qg.HOLD, qg.HOLD)):
             with self.subTest(decision=decision):
@@ -177,65 +332,331 @@ class ReleaseGovernanceTest(unittest.TestCase):
                 if decision == qg.BLOCK_RELEASE:
                     report["findings"] = [{"severity": qg.CRITICAL,
                                            "code": "crit-1"}]
-                gate = qg.gate(report)
-                self.assertEqual(gate["decision"], expected)
+                self.assertEqual(qg.gate(report)["decision"], expected)
                 m = rm.build_manifest(PROJECT, ART, report, decision, "local")
-                result = rm.verify_manifest(m, PROJECT)
-                self.assertEqual(result["status"], "BLOCKED")
+                self.assertEqual(rm.verify_manifest(m, PROJECT)["status"],
+                                 "BLOCKED")
                 with self.assertRaises(rm.ReleaseError):
                     rm.record_release(m, decision=qg.RELEASE,
-                                      actor=panelauth.PANEL_PRINCIPAL,
-                                      public_key_path=str(self.pub))
+                                      session_id=self.session)
 
-    def test_08_old_approval_replay_rejected(self):
+    def test_15_actor_is_session_derived_not_caller_supplied(self):
+        m = self._signed()
+        with self.assertRaises(TypeError):
+            rm.record_release(m, decision=qg.RELEASE,
+                              session_id=self.session,
+                              actor="fabricated-actor")
+        entry = self._record(m)
+        self.assertEqual(entry["actor"], panelauth.PANEL_PRINCIPAL)
+        self.assertTrue(entry["actor_trusted"])
+        self.assertEqual(entry["history"][0]["actor"],
+                         panelauth.PANEL_PRINCIPAL)
+
+    def test_16_approval_from_other_session_rejected(self):
+        other = self._session("other")
         m = self._manifest()
-        token = self._approval(m)
-        with mock.patch.dict(os.environ, {"AF_P09_KEY": str(self.key)}):
+        token = self._token(m, self.session)   # approval belongs to self.session
+        rm.bind_approval(m, token)
+        gov.consume_release_approval(token, PROJECT, self.session,
+                                     m["release_id"], m["artifact_sha256"],
+                                     expected_evidence_sha256=m["evidence"][
+                                         "sha256"])
+        with self.assertRaises(rm.ReleaseError):
             rm.sign_manifest(m, key_path_env="AF_P09_KEY",
-                             confirm_token=token, session_id=self.session)
-        with self.assertRaises(Exception):
-            confirmations.consume(token, PROJECT, self.session)
+                             session_id=other, public_key_path=str(self.pub))
+        with self.assertRaises(rm.ReleaseError):
+            rm.record_release(m, decision=qg.RELEASE, session_id=other)
 
-    def test_09_artifact_change_after_approval_rejected(self):
+    def test_17_forged_actor_in_approval_record_rejected(self):
+        m = self._signed()
+        data = json.loads(gov._STORE.read_text())
+        data["approvals"][0]["actor"] = "forged-actor"
+        gov._STORE.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaises(rm.ReleaseError):
+            rm.record_release(m, decision=qg.RELEASE,
+                              session_id=self.session,
+                              public_key_path=str(self.pub))
+
+    def test_18_expired_or_invalid_session_rejected(self):
+        m = self._signed()
+        with self.assertRaises(rm.ReleaseError):
+            rm.record_release(m, decision=qg.RELEASE,
+                              session_id="not-a-real-session")
+        with self.assertRaises(gov.GovernanceError):
+            gov.request_release_approval(
+                PROJECT, "rel-x", "a" * 64, ["local"], "not-a-real-session")
+
+    # ------------------------------------------------------------- budget F1
+    def test_19_budget_limit_and_missing_cost_fail_closed(self):
+        self._policy(per_release_usd=-1)
+        est = gov.estimate_release_cost(PROJECT, ["local"])
+        with self.assertRaises(gov.GovernanceError):
+            gov.check_release_budget(PROJECT, est)
+        self._policy(per_release_usd=1)
+        unknown = gov.estimate_release_cost(PROJECT, ["paid-external"])
+        self.assertEqual(unknown["status"], "BLOCKED")
+        with self.assertRaises(gov.GovernanceError):
+            gov.check_release_budget(PROJECT, unknown)
+
+    def test_20_concurrent_nonzero_budget_only_one_approved(self):
+        self._policy(per_release_usd=10, daily_usd=10, paid_channel=6.0)
+        queue = multiprocessing.Queue()
+        ids = ["rel-concurrent-a", "rel-concurrent-b"]
+        procs = [multiprocessing.Process(target=_budget_worker,
+                                         args=(str(self.root), rid,
+                                               self.session, queue))
+                 for rid in ids]
+        for p in procs:
+            p.start()
+        out = [queue.get(timeout=60) for _ in procs]
+        for p in procs:
+            p.join(timeout=60)
+        approved = [x for x in out if x.startswith("ok:")]
+        self.assertEqual(len(approved), 1, out)
+        self.assertEqual(len(gov.reservations(PROJECT)), 1)
+        self.assertEqual(gov.active_reserved_today(), 6.0)
+
+    def test_21_cancel_and_expiry_release_reserved_budget(self):
+        self._policy(per_release_usd=10, daily_usd=10, paid_channel=6.0)
         m = self._manifest()
-        self._approval(m)
-        self.artifact.write_text("changed after approval\n", encoding="utf-8")
-        result = rm.verify_manifest(m, PROJECT)
-        self.assertEqual(result["status"], "BLOCKED")
+        token = gov.request_release_approval(
+            PROJECT, m["release_id"], m["artifact_sha256"], ["paid-local"],
+            self.session, evidence_sha256=m["evidence"]["sha256"]
+        )["confirm_token"]
+        self.assertEqual(gov.active_reserved_today(), 6.0)
+        gov.cancel_release_reservation(token, PROJECT, self.session)
+        self.assertEqual(gov.active_reserved_today(), 0.0)
+        self.assertEqual(gov.reservations(PROJECT)[0]["state"], "CANCELLED")
+        token2 = gov.request_release_approval(
+            PROJECT, m["release_id"] + "-2", m["artifact_sha256"],
+            ["paid-local"], self.session,
+            evidence_sha256=m["evidence"]["sha256"])["confirm_token"]
+        self.assertEqual(gov.active_reserved_today(), 6.0)
+        data = json.loads(gov._STORE.read_text())
+        for row in data["reservations"]:
+            if row["token"] == token2:
+                row["expires"] = time.time() - 1
+        gov._STORE.write_text(json.dumps(data), encoding="utf-8")
+        self.assertEqual(gov.expire_release_reservations(), 1)
+        self.assertEqual(gov.active_reserved_today(), 0.0)
+        self.assertEqual(gov.reservations(PROJECT)[-1]["state"], "EXPIRED")
 
-    # --------------------------------------------------- release ledger
-    def test_10_signed_release_record_and_rollback_target(self):
+    def test_22_policy_revalidated_at_consume(self):
+        self._policy(per_release_usd=10, daily_usd=10, paid_channel=1.0)
+        token = gov.request_release_approval(
+            PROJECT, "rel-policy", "a" * 64, ["paid-local"], self.session,
+            evidence_sha256="b" * 64)["confirm_token"]
+        self._policy(paid_channel=2.0)
+        with self.assertRaises(gov.GovernanceError) as ctx:
+            gov.consume_release_approval(token, PROJECT, self.session,
+                                         "rel-policy", "a" * 64,
+                                         expected_evidence_sha256="b" * 64)
+        self.assertIn("policy-changed-at-consume", str(ctx.exception))
+
+    def test_23_crash_after_reserve_then_fresh_process_recovers(self):
+        self._policy(per_release_usd=10, daily_usd=10, paid_channel=1.0)
+        script = self.root / "reserve_child.py"
+        script.write_text('''import os
+from pathlib import Path
+from core import release_governance as gov
+import core.panelauth as pa, time
+root = Path(os.environ["AF_P09_ROOT"])
+gov._STORE = root / "data" / "release_governance.json"
+gov._CONFIG = root / "config" / "release_policy.json"
+s = os.environ["AF_P09_SESSION"]
+pa._sessions[s] = {"exp": time.time()+86400, "csrf": "c",
+                   "created": time.time()}
+gov.request_release_approval("p09", "rel-crash", "a"*64, ["paid-local"], s,
+                             evidence_sha256="b"*64)
+''', encoding="utf-8")
+        child = subprocess.run([sys.executable, str(script)], env=dict(
+            self.env, AF_P09_ROOT=str(self.root),
+            AF_P09_SESSION=self.session,
+            AF_P09_GOV_CRASH_AT="after-reserve"),
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(child.returncode, 97, child.stderr[:2000])
+        self.assertEqual(len(gov.reservations(PROJECT)), 1)
+        self.assertEqual(gov.reservations(PROJECT)[0]["state"], "RESERVED")
+        # Fresh retry settles the orphan and creates a usable approval.
+        result = gov.request_release_approval(
+            PROJECT, "rel-crash", "a" * 64, ["paid-local"], self.session,
+            evidence_sha256="b" * 64)
+        self.assertEqual(result["reservation"], "created")
+        rows = gov.reservations(PROJECT)
+        self.assertEqual(len([r for r in rows if r["state"] == "RESERVED"]), 1)
+        self.assertEqual(len([r for r in rows if r["state"] == "CANCELLED"]), 1)
+        confirmations.peek(result["confirm_token"], PROJECT, self.session)
+
+    # ----------------------------------------------------- release / F5
+    def test_24_signed_release_record_and_rollback_target(self):
         first = self._signed()
-        rm.record_release(first, decision=qg.RELEASE,
-                          actor=panelauth.PANEL_PRINCIPAL,
-                          public_key_path=str(self.pub))
+        self._record(first)
         self.artifact.write_text("second deliverable\n", encoding="utf-8")
+        self._write_evidence("evidence revision two\n")
         second = self._signed()
-        rm.record_release(second, decision=qg.RELEASE,
-                          actor=panelauth.PANEL_PRINCIPAL,
-                          public_key_path=str(self.pub))
+        self._record(second)
         rows = rm.list_release_records(PROJECT)
         self.assertEqual(len(rows), 2)
         target = rm.rollback_target(PROJECT, "local", second["release_id"])
         self.assertEqual(target["id"], first["release_id"])
 
-    def test_11_invalid_rollback_target_rejected(self):
+    def test_25_invalid_rollback_target_rejected(self):
         m = self._signed()
-        rm.record_release(m, decision=qg.RELEASE,
-                          actor=panelauth.PANEL_PRINCIPAL,
-                          public_key_path=str(self.pub))
+        self._record(m)
         with self.assertRaises(rm.ReleaseError):
             rm.rollback_target(PROJECT, "local", m["release_id"])
 
-    def test_12_concurrent_release_records_one_winner(self):
+    def test_26_execute_rollback_is_local_recoverable_and_append_only(self):
+        first = self._signed()
+        self._record(first)
+        self.artifact.write_text("second deliverable\n", encoding="utf-8")
+        self._write_evidence("evidence revision two\n")
+        second = self._signed()
+        self._record(second)
+        before = len(rm.list_all_records(PROJECT))
+        entry = rm.execute_rollback(PROJECT, "local", second["release_id"],
+                                    self.session)
+        self.assertEqual(entry["result"], "PASS")
+        self.assertFalse(entry["external_operation"])
+        self.assertEqual(entry["actor"], panelauth.PANEL_PRINCIPAL)
+        self.assertEqual(entry["session_id"], self.session)
+        self.assertEqual(entry["target_id"], first["release_id"])
+        self.assertEqual(self.artifact.read_text(),
+                         "real deliverable content\n")
+        self.assertEqual(len(rm.list_all_records(PROJECT)), before + 1)
+        self.assertEqual(len(rm.list_release_records(PROJECT)), 2)
+        self.assertEqual(entry["history"][0]["action"], "rollback-restored")
+
+    def test_27_duplicate_and_tampered_rollback_target_rejected(self):
+        first = self._signed()
+        self._record(first)
+        self.artifact.write_text("second deliverable\n", encoding="utf-8")
+        self._write_evidence("evidence revision two\n")
+        second = self._signed()
+        self._record(second)
+        rm.execute_rollback(PROJECT, "local", second["release_id"],
+                            self.session)
+        with self.assertRaises(rm.ReleaseError) as ctx:
+            rm.execute_rollback(PROJECT, "local", second["release_id"],
+                                self.session)
+        self.assertIn("rollback-already-executed", str(ctx.exception))
+        # Tampered snapshot of a fresh target is rejected.
+        self.artifact.write_text("third deliverable\n", encoding="utf-8")
+        self._write_evidence("evidence revision three\n")
+        third = self._signed()
+        self._record(third)
+        prev_entry = rm.get_release_record(PROJECT, second["release_id"])
+        snap = rm._STORE.parent / prev_entry["snapshot_path"]
+        snap.write_bytes(b"tampered-snapshot")
+        with self.assertRaises(rm.ReleaseError) as ctx:
+            rm.rollback_target(PROJECT, "local", third["release_id"])
+        self.assertIn("rollback-target-tampered", str(ctx.exception))
+
+    def test_28_tampered_target_manifest_rejected(self):
+        first = self._signed()
+        self._record(first)
+        self.artifact.write_text("second deliverable\n", encoding="utf-8")
+        self._write_evidence("evidence revision two\n")
+        second = self._signed()
+        self._record(second)
+        data = json.loads(rm._STORE.read_text())
+        for row in data["releases"]:
+            if row["id"] == first["release_id"]:
+                row["manifest"]["channel"] = "downloads"
+        rm._STORE.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaises(rm.ReleaseError) as ctx:
+            rm.rollback_target(PROJECT, "local", second["release_id"])
+        self.assertIn("rollback-target-not-verified", str(ctx.exception))
+
+    def test_29_release_rollback_pending_guards(self):
+        first = self._signed()
+        self._record(first)
+        self.artifact.write_text("second deliverable\n", encoding="utf-8")
+        self._write_evidence("evidence revision two\n")
+        second = self._signed()
+        data = json.loads(rm._STORE.read_text())
+        data["pending"].append({"id": "rb-guard", "kind": "rollback",
+            "project": PROJECT, "state": "PENDING",
+            "expires": time.time() + 300})
+        rm._STORE.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaises(rm.ReleaseError) as ctx:
+            rm.record_release(second, decision=qg.RELEASE,
+                              session_id=self.session)
+        self.assertIn("rollback-in-progress", str(ctx.exception))
+        data = json.loads(rm._STORE.read_text())
+        data["pending"] = [{"id": "rel-guard", "kind": "release",
+            "project": PROJECT, "state": "PENDING",
+            "expires": time.time() + 300}]
+        rm._STORE.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaises(rm.ReleaseError) as ctx:
+            rm.execute_rollback(PROJECT, "local", second["release_id"],
+                                self.session)
+        self.assertIn("release-in-progress", str(ctx.exception))
+
+    def test_30_concurrent_rollback_one_winner(self):
+        first = self._signed()
+        self._record(first)
+        self.artifact.write_text("second deliverable\n", encoding="utf-8")
+        self._write_evidence("evidence revision two\n")
+        second = self._signed()
+        self._record(second)
+        queue = multiprocessing.Queue()
+        procs = [multiprocessing.Process(target=_rollback_worker,
+                 args=(str(self.root), self.session, second["release_id"],
+                       queue)) for _ in range(4)]
+        for p in procs:
+            p.start()
+        out = [queue.get(timeout=60) for _ in procs]
+        for p in procs:
+            p.join(timeout=60)
+        self.assertEqual(out.count("ok"), 1, out)
+        self.assertEqual(len(rm.list_rollback_records(PROJECT)), 1)
+
+    def test_31_crash_before_rollback_record_then_fresh_recovery(self):
+        first = self._signed()
+        self._record(first)
+        self.artifact.write_text("second deliverable\n", encoding="utf-8")
+        self._write_evidence("evidence revision two\n")
+        second = self._signed()
+        self._record(second)
+        script = self.root / "rollback_child.py"
+        script.write_text('''import os
+from pathlib import Path
+import core.config as c
+from core import release_manifest as rm
+from core.tests import trusted_session
+root = Path(os.environ["AF_P09_ROOT"])
+c.PROJECT_ROOT = root
+c.PROJECTS_DIR = root / "projects"
+rm._STORE = root / "data" / "release_ledger.json"
+os.environ["AF_RELEASE_PUBLIC_KEY"] = str(root / "pub.pem")
+s = trusted_session()
+rm.execute_rollback("p09", "local", os.environ["AF_CURRENT_ID"], s)
+''', encoding="utf-8")
+        child = subprocess.run([sys.executable, str(script)], env=dict(
+            self.env, AF_P09_ROOT=str(self.root),
+            AF_CURRENT_ID=second["release_id"],
+            AF_P09_CRASH_AT="before-rollback-record"),
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(child.returncode, 97, child.stderr[:2000])
+        self.assertEqual(len(rm.list_rollback_records(PROJECT)), 0)
+        recovered = rm.recover_rollback(PROJECT, self.session)
+        self.assertEqual(len(recovered), 1)
+        self.assertEqual(recovered[0]["result"], "PASS")
+        self.assertEqual(self.artifact.read_text(), "second deliverable\n")
+        rows = [r for r in rm.list_rollback_records(PROJECT)
+                if r["kind"] == "rollback-recovery"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["actor"], panelauth.PANEL_PRINCIPAL)
+
+    # --------------------------------------------- concurrency / channel
+    def test_32_concurrent_release_records_one_winner(self):
         m = self._signed()
         (self.root / "manifest.json").write_text(json.dumps(m),
                                                   encoding="utf-8")
         queue = multiprocessing.Queue()
-        worker_env = {rm.PUBLIC_KEY_ENV: str(self.pub)}
-        procs = [multiprocessing.Process(target=_worker,
-                                         args=(str(self.root), worker_env,
-                                               queue))
+        procs = [multiprocessing.Process(target=_record_worker,
+                 args=(str(self.root), self.session, queue))
                  for _ in range(4)]
         for p in procs:
             p.start()
@@ -245,7 +666,7 @@ class ReleaseGovernanceTest(unittest.TestCase):
         self.assertEqual(out.count("ok"), 1, out)
         self.assertEqual(len(rm.list_release_records(PROJECT)), 1)
 
-    def test_13_crash_before_record_then_fresh_process_completes(self):
+    def test_33_crash_before_record_then_fresh_process_completes(self):
         m = self._signed()
         (self.root / "manifest.json").write_text(json.dumps(m),
                                                   encoding="utf-8")
@@ -253,47 +674,38 @@ class ReleaseGovernanceTest(unittest.TestCase):
         script.write_text('''import json, os
 from pathlib import Path
 import core.config as c
-from core import release_manifest as rm, panelauth
+import core.panelauth as pa, time
+from core import release_manifest as rm, release_governance as gov
 root = Path(os.environ["AF_P09_ROOT"])
 c.PROJECT_ROOT = root
 c.PROJECTS_DIR = root / "projects"
 rm._STORE = root / "data" / "release_ledger.json"
+gov._STORE = root / "data" / "release_governance.json"
+gov._CONFIG = root / "config" / "release_policy.json"
+os.environ["AF_RELEASE_PUBLIC_KEY"] = str(root / "pub.pem")
+s = os.environ["AF_P09_SESSION"]
+pa._sessions[s] = {"exp": time.time()+86400, "csrf": "c",
+                   "created": time.time()}
 m = json.loads((root / "manifest.json").read_text())
-rm.record_release(m, decision="RELEASE", actor=panelauth.PANEL_PRINCIPAL,
+rm.record_release(m, decision="RELEASE", session_id=s,
                   public_key_path=str(root / "pub.pem"))
 ''', encoding="utf-8")
         env = dict(self.env, AF_P09_ROOT=str(self.root),
-                   AF_P09_CRASH_AT="before-record",
-                   PYTHONPATH=str(Path(__file__).resolve().parents[2]))
+                   AF_P09_SESSION=self.session,
+                   AF_P09_CRASH_AT="before-record")
         child = subprocess.run([sys.executable, str(script)], env=env,
                                capture_output=True, text=True, timeout=60)
         self.assertEqual(child.returncode, 97, child.stderr[:2000])
         self.assertEqual(rm.list_release_records(PROJECT), [])
-        # Fresh process (no crash flag) completes the same operation.
-        env = dict(env, AF_P09_CRASH_AT="")
-        child2 = subprocess.run([sys.executable, str(script)], env=env,
+        child2 = subprocess.run([sys.executable, str(script)],
+                                env=dict(env, AF_P09_CRASH_AT=""),
                                 capture_output=True, text=True, timeout=60)
         self.assertEqual(child2.returncode, 0, child2.stderr[:2000])
         rows = rm.list_release_records(PROJECT)
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["artifact_sha256"], m["artifact_sha256"])
 
-    # ---------------------------------------------------------- cost
-    def test_14_budget_limit_and_missing_cost_fail_closed(self):
-        cfg = json.loads(gov._CONFIG.read_text())
-        cfg["spending"]["per_release_usd"] = -1
-        gov._CONFIG.write_text(json.dumps(cfg), encoding="utf-8")
-        est = gov.estimate_release_cost(PROJECT, ["local"])
-        with self.assertRaises(gov.GovernanceError):
-            gov.check_release_budget(PROJECT, est)
-        cfg["spending"]["per_release_usd"] = 1
-        gov._CONFIG.write_text(json.dumps(cfg), encoding="utf-8")
-        unknown = gov.estimate_release_cost(PROJECT, ["paid-external"])
-        self.assertEqual(unknown["status"], "BLOCKED")
-        with self.assertRaises(gov.GovernanceError):
-            gov.check_release_budget(PROJECT, unknown)
-
-    def test_15_channel_claim_idempotency(self):
+    def test_34_channel_claim_idempotency(self):
         key = gov.channel_idempotency_key(PROJECT, "rel-x", "local", "host")
         queue = multiprocessing.Queue()
         procs = [multiprocessing.Process(target=_claim_worker,
@@ -306,27 +718,262 @@ rm.record_release(m, decision="RELEASE", actor=panelauth.PANEL_PRINCIPAL,
             p.join(timeout=30)
         self.assertEqual(out.count("ok"), 1, out)
 
-    def test_16_release_decision_gate_rejects_unsigned(self):
+    def test_35_release_decision_gate_rejects_unsigned(self):
         m = self._manifest()
         with self.assertRaises(rm.ReleaseError):
             rm.record_release(m, decision=qg.RELEASE,
-                              actor=panelauth.PANEL_PRINCIPAL,
-                              public_key_path=str(self.pub))
+                              session_id=self.session)
 
-    def test_17_self_asserted_verified_flag_cannot_bypass(self):
-        m = self._manifest()
-        # Forge only the self-asserted flag + a fake signature; the manifest
-        # integrity hash stays valid because signature is excluded from it.
-        m["signature"] = {"algorithm": "SHA256-RSA-PKCS1v15",
-                          "key_id": "forged", "signature": "deadbeef",
-                          "verified": True}
-        result = rm.verify_manifest(m, PROJECT, require_signature=True,
-                                    public_key_path=str(self.pub))
-        self.assertEqual(result["status"], "BLOCKED")
+    # -------------------------------------- independent-audit regression
+    def test_36_release_id_path_escape_rejected(self):
+        for rid in ("../../ESCAPED", "/tmp/absolute", "bad id"):
+            with self.subTest(rid=rid):
+                with self.assertRaises(rm.ReleaseError):
+                    rm.build_manifest(PROJECT, ART, self._report(qg.RELEASE),
+                                      qg.RELEASE, "local", release_id=rid)
+        self.assertFalse((self.root / "ESCAPED.bin").exists())
+        # A ledger snapshot path that escapes data/ is also refused.
+        m = self._signed()
+        self._record(m)
+        data = json.loads(rm._STORE.read_text())
+        for row in data["releases"]:
+            if row["id"] == m["release_id"]:
+                row["snapshot_path"] = "release_artifacts/../../ESCAPED.bin"
+        rm._STORE.write_text(json.dumps(data), encoding="utf-8")
         with self.assertRaises(rm.ReleaseError):
-            rm.record_release(m, decision=qg.RELEASE,
-                              actor=panelauth.PANEL_PRINCIPAL,
-                              public_key_path=str(self.pub))
+            rm.rollback_target(PROJECT, "local", m["release_id"] + "-x")
+
+    def test_37_consumed_approval_cannot_be_rebought(self):
+        self._policy(per_release_usd=10, daily_usd=10, paid_channel=1.0)
+        args = (PROJECT, "rel-once", "a" * 64, ["paid-local"], self.session)
+        token = gov.request_release_approval(
+            *args, evidence_sha256="b" * 64)["confirm_token"]
+        gov.consume_release_approval(token, PROJECT, self.session,
+                                     "rel-once", "a" * 64,
+                                     expected_evidence_sha256="b" * 64)
+        self.assertEqual(gov.spent_today(), 1.0)
+        with self.assertRaises(gov.GovernanceError) as ctx:
+            gov.request_release_approval(
+                *args, evidence_sha256="b" * 64)
+        self.assertIn("release-already-approved", str(ctx.exception))
+        self.assertEqual(gov.spent_today(), 1.0)
+
+    def test_38_critical_finding_cannot_be_downgraded(self):
+        report = self._report(qg.RELEASE)
+        report["findings"] = [{"severity": qg.CRITICAL, "code": "crit-x",
+                               "status": qg.FAIL}]
+        self.assertEqual(qg.gate(report)["decision"], qg.RELEASE)
+        with self.assertRaises(rm.ReleaseError):
+            rm.build_manifest(PROJECT, ART, report, qg.RELEASE, "local")
+        m = self._manifest()
+        m["findings"] = report["findings"]
+        m["manifest_sha256"] = rm._decision_fingerprint(rm._body(m))
+        self.assertEqual(rm.verify_manifest(m, PROJECT)["status"], "BLOCKED")
+
+    def test_39_absent_rollback_destination_rejected(self):
+        first = self._signed()
+        self._record(first)
+        self.artifact.write_text("second\n", encoding="utf-8")
+        self._write_evidence("ev2\n")
+        second = self._signed()
+        self._record(second)
+        self.artifact.unlink()
+        with self.assertRaises(rm.ReleaseError) as ctx:
+            rm.execute_rollback(PROJECT, "local", second["release_id"],
+                                self.session)
+        self.assertIn("rollback-destination-not-found", str(ctx.exception))
+
+    def test_40_concurrent_rollbacks_different_targets_one_winner(self):
+        first = self._signed()
+        self._record(first)
+        self.artifact.write_text("second\n", encoding="utf-8")
+        self._write_evidence("ev2\n")
+        second = self._signed()
+        self._record(second)
+        self.artifact.write_text("third\n", encoding="utf-8")
+        self._write_evidence("ev3\n")
+        third = self._signed()
+        self._record(third)
+        queue = multiprocessing.Queue()
+        procs = [multiprocessing.Process(target=_rollback_worker,
+                 args=(str(self.root), self.session,
+                       second["release_id"] if i % 2 else
+                       third["release_id"], queue)) for i in range(4)]
+        for p in procs:
+            p.start()
+        out = [queue.get(timeout=60) for _ in procs]
+        for p in procs:
+            p.join(timeout=60)
+        self.assertEqual(out.count("ok"), 1, out)
+        self.assertEqual(len(rm.list_rollback_records(PROJECT)), 1)
+
+    # ------------------------------- second independent-audit regression
+    def test_41_session_rotation_cannot_rebuy_approval(self):
+        self._policy(per_release_usd=10, daily_usd=10, paid_channel=1.0)
+        args = (PROJECT, "rel-once", "a" * 64, ["paid-local"], self.session)
+        token = gov.request_release_approval(
+            *args, evidence_sha256="b" * 64)["confirm_token"]
+        gov.consume_release_approval(token, PROJECT, self.session,
+                                     "rel-once", "a" * 64,
+                                     expected_evidence_sha256="b" * 64)
+        other = self._session("rotated")
+        with self.assertRaises(gov.GovernanceError) as ctx:
+            gov.request_release_approval(PROJECT, "rel-once", "a" * 64,
+                                         ["paid-local"], other,
+                                         evidence_sha256="b" * 64)
+        self.assertIn("release-already-approved", str(ctx.exception))
+        self.assertEqual(gov.spent_today(), 1.0)
+
+    def test_42_channel_reorder_cannot_rebuy_approval(self):
+        self._policy(per_release_usd=10, daily_usd=10, paid_channel=1.0)
+        token = gov.request_release_approval(
+            PROJECT, "rel-once", "a" * 64, ["paid-local"], self.session,
+            evidence_sha256="b" * 64)["confirm_token"]
+        gov.consume_release_approval(token, PROJECT, self.session,
+                                     "rel-once", "a" * 64,
+                                     expected_evidence_sha256="b" * 64)
+        with self.assertRaises(gov.GovernanceError):
+            gov.request_release_approval(
+                PROJECT, "rel-once", "a" * 64, ["paid-local", "local"],
+                self.session, evidence_sha256="b" * 64)
+        self.assertEqual(gov.spent_today(), 1.0)
+
+    def test_43_forged_critical_findings_cannot_be_signed(self):
+        m = self._manifest()
+        self._token(m)
+        m["critical_findings"] = ["crit-claimed"]
+        m["high_findings"] = ["high-claimed"]
+        m["manifest_sha256"] = rm._decision_fingerprint(rm._body(m))
+        with self.assertRaises(rm.ReleaseError):
+            self._sign(m)
+
+    def test_44_explicit_artifact_override_stays_contained(self):
+        m = self._manifest()
+        outside = self.root / "outside-artifact.txt"
+        outside.write_bytes(self.artifact.read_bytes())
+        result = rm.verify_manifest(m, PROJECT, artifact_path=outside)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertTrue(any(c["name"] == "artifact-sha256" and
+                            c["status"] != "PASS" for c in result["checks"]))
+
+    def _rollback_crash_setup(self):
+        first = self._signed()
+        self._record(first)
+        self.artifact.write_text("second\n", encoding="utf-8")
+        self._write_evidence("ev2\n")
+        second = self._signed()
+        self._record(second)
+        script = self.root / "rb_child.py"
+        script.write_text('''import os
+from pathlib import Path
+import core.config as c
+import core.panelauth as pa, time
+from core import release_manifest as rm
+root = Path(os.environ["AF_P09_ROOT"])
+c.PROJECT_ROOT = root
+c.PROJECTS_DIR = root / "projects"
+rm._STORE = root / "data" / "release_ledger.json"
+os.environ["AF_RELEASE_PUBLIC_KEY"] = str(root / "pub.pem")
+s = os.environ["AF_P09_SESSION"]
+pa._sessions[s] = {"exp": time.time()+86400, "csrf": "c",
+                   "created": time.time()}
+rm.execute_rollback("p09", "local", os.environ["AF_CURRENT_ID"], s)
+''', encoding="utf-8")
+        child = subprocess.run([sys.executable, str(script)], env=dict(
+            self.env, AF_P09_ROOT=str(self.root),
+            AF_P09_SESSION=self.session,
+            AF_CURRENT_ID=second["release_id"],
+            AF_P09_CRASH_AT="before-rollback-record"),
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(child.returncode, 97, child.stderr[:2000])
+        return first, second
+
+    def test_45_recovery_then_execute_again_rejected(self):
+        first, second = self._rollback_crash_setup()
+        recovered = rm.recover_rollback(PROJECT, self.session)
+        self.assertEqual(len(recovered), 1)
+        self.assertEqual(recovered[0]["result"], "PASS")
+        with self.assertRaises(rm.ReleaseError) as ctx:
+            rm.execute_rollback(PROJECT, "local", second["release_id"],
+                                self.session)
+        self.assertIn("rollback-already-executed", str(ctx.exception))
+
+    def test_46_expired_marker_cannot_revert_successful_rollback(self):
+        first, second = self._rollback_crash_setup()
+        data = json.loads(rm._STORE.read_text())
+        for row in data["pending"]:
+            if row.get("kind") == "rollback":
+                row["expires"] = time.time() - 1
+        rm._STORE.write_text(json.dumps(data), encoding="utf-8")
+        rm.execute_rollback(PROJECT, "local", second["release_id"],
+                            self.session)
+        self.assertEqual(self.artifact.read_text(), "real deliverable content\n")
+        recovered = rm.recover_rollback(PROJECT, self.session)
+        self.assertTrue(all(r["result"] != "PASS" for r in recovered),
+                        recovered)
+        self.assertEqual(self.artifact.read_text(), "real deliverable content\n")
+
+    def test_47_only_one_live_reservation_per_release_subject(self):
+        self._policy(per_release_usd=10, daily_usd=10, paid_channel=1.0)
+        first = gov.request_release_approval(
+            PROJECT, "rel-once", "a" * 64, ["paid-local"], self.session,
+            evidence_sha256="b" * 64)
+        second = gov.request_release_approval(
+            PROJECT, "rel-once", "a" * 64, ["paid-local", "local"],
+            self.session, evidence_sha256="b" * 64)
+        self.assertEqual(second["confirm_token"], first["confirm_token"])
+        self.assertEqual(len([r for r in gov.reservations(PROJECT)
+                              if r["state"] == "RESERVED"]), 1)
+        gov.consume_release_approval(first["confirm_token"], PROJECT,
+                                     self.session, "rel-once", "a" * 64,
+                                     expected_evidence_sha256="b" * 64)
+        with self.assertRaises(gov.GovernanceError):
+            gov.request_release_approval(
+                PROJECT, "rel-once", "a" * 64, ["paid-local"], self.session,
+                evidence_sha256="b" * 64)
+        self.assertEqual(gov.spent_today(), 1.0)
+
+    def test_48_two_crashed_rollbacks_yield_one_pass_recovery(self):
+        first, second = self._rollback_crash_setup()
+        data = json.loads(rm._STORE.read_text())
+        for row in data["pending"]:
+            if row.get("kind") == "rollback":
+                row["expires"] = time.time() - 1
+        rm._STORE.write_text(json.dumps(data), encoding="utf-8")
+        script = self.root / "rb_child2.py"
+        script.write_text('''import os
+from pathlib import Path
+import core.config as c
+import core.panelauth as pa, time
+from core import release_manifest as rm
+root = Path(os.environ["AF_P09_ROOT"])
+c.PROJECT_ROOT = root
+c.PROJECTS_DIR = root / "projects"
+rm._STORE = root / "data" / "release_ledger.json"
+os.environ["AF_RELEASE_PUBLIC_KEY"] = str(root / "pub.pem")
+s = os.environ["AF_P09_SESSION"]
+pa._sessions[s] = {"exp": time.time()+86400, "csrf": "c",
+                   "created": time.time()}
+rm.execute_rollback("p09", "local", os.environ["AF_CURRENT_ID"], s)
+''', encoding="utf-8")
+        child = subprocess.run([sys.executable, str(script)], env=dict(
+            self.env, AF_P09_ROOT=str(self.root),
+            AF_P09_SESSION=self.session,
+            AF_CURRENT_ID=second["release_id"],
+            AF_P09_CRASH_AT="before-rollback-record"),
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(child.returncode, 97, child.stderr[:2000])
+        recovered = rm.recover_rollback(PROJECT, self.session)
+        passes = [r for r in recovered if r["result"] == "PASS"]
+        self.assertEqual(len(passes), 1, recovered)
+
+    def test_49_skipped_critical_does_not_block_release(self):
+        report = self._report(qg.RELEASE)
+        report["findings"] = [{"severity": qg.CRITICAL, "code": "skip-crit",
+                               "status": qg.SKIPPED}]
+        m = rm.build_manifest(PROJECT, ART, report, qg.RELEASE, "local")
+        self.assertEqual(m["critical_findings"], [])
+        self.assertEqual(rm.verify_manifest(m, PROJECT)["status"], "PASS")
 
 
 if __name__ == "__main__":

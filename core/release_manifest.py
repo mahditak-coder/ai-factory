@@ -1,8 +1,8 @@
 """AF Phase 09 — governed, versioned release manifest and decision ledger.
 
 Extends the EXISTING canonical contracts (release, quality_gate, opstatus,
-action_gate, confirmations, panelauth). No second registry, no new quality
-system, no release/publish side effect in this module.
+action_gate, confirmations, panelauth, paths, production_assets). No second
+registry, no new quality system, no release/publish side effect in this module.
 
 Signing uses an operator-supplied OpenSSL private key whose PATH is read only
 from the environment. No key bytes enter the repository, log or report.
@@ -13,6 +13,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -24,7 +25,8 @@ from pathlib import Path
 
 import core.config as config
 from core import (action_gate, boundary, confirmations, opstatus, panelauth,
-                  production_assets, quality_gate as qg, release as rel)
+                  paths, production_assets, quality_gate as qg,
+                  release_governance as gov, release as rel)
 
 SCHEMA = "af-release-manifest-1.0"
 LEDGER_SCHEMA = "af-release-ledger-1.0"
@@ -32,6 +34,10 @@ MANIFEST_FILE = "release.manifest.json"
 SIG_FILE = "MANIFEST.sig"
 PUB_FILE = "MANIFEST.pub"
 PUBLIC_KEY_ENV = "AF_RELEASE_PUBLIC_KEY"
+# Local, reversible state used only for crash recovery; no deployment is run.
+_PENDING_TTL = 5 * 60
+_CRASH_ENV = "AF_P09_CRASH_AT"
+_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{3,63}$")
 _STORE = config.PROJECT_ROOT / "data" / "release_ledger.json"
 _LOCK = threading.RLock()
 
@@ -58,7 +64,7 @@ def _lock():
 
 
 def _empty() -> dict:
-    return {"schema": LEDGER_SCHEMA, "releases": []}
+    return {"schema": LEDGER_SCHEMA, "releases": [], "pending": []}
 
 
 def _load() -> dict:
@@ -75,12 +81,18 @@ def _load() -> dict:
     if (not isinstance(data, dict) or data.get("schema") != LEDGER_SCHEMA or
             not isinstance(data.get("releases"), list)):
         raise ReleaseError("ledger-invalid-root")
+    if "pending" not in data:
+        data["pending"] = []          # non-destructive additive migration
+    if not isinstance(data["pending"], list):
+        raise ReleaseError("ledger-invalid-pending")
     for row in data["releases"]:
         if (not isinstance(row, dict) or not isinstance(row.get("id"), str) or
-                not isinstance(row.get("artifact_path"), str) or
-                not isinstance(row.get("artifact_sha256"), str) or
                 not isinstance(row.get("history"), list)):
             raise ReleaseError("ledger-invalid-entry")
+        if row.get("kind") == "release" and not (
+                isinstance(row.get("artifact_path"), str) and
+                isinstance(row.get("artifact_sha256"), str)):
+            raise ReleaseError("ledger-invalid-release-entry")
     return data
 
 
@@ -102,6 +114,30 @@ def _save(data: dict) -> None:
                 pass
 
 
+def _atomic_write(path: Path, payload: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / (".%s.%d.%d.%s.tmp" % (
+        path.name, os.getpid(), threading.get_ident(), secrets.token_hex(6)))
+    try:
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(str(tmp), str(path))
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def _snapshot_dir() -> Path:
+    return _STORE.parent / "release_artifacts"
+
+
+def _backup_dir() -> Path:
+    return _STORE.parent / "rollback_backups"
+
+
 def _decision_fingerprint(data: dict) -> str:
     blob = json.dumps(data, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()
@@ -111,41 +147,150 @@ def _sha(path: Path) -> str:
     return production_assets.sha256_file(path)
 
 
+def _contained_path(project: str, rel: str) -> Path:
+    """Validate project name and resolve rel INSIDE that project (F2)."""
+    if not paths.project_name_valid(project):
+        raise ReleaseError("invalid-project-name")
+    try:
+        return paths.project_path(project, rel)
+    except (PermissionError, FileNotFoundError, ValueError, OSError) as exc:
+        raise ReleaseError("path-containment-failed:%s" %
+                           type(exc).__name__) from exc
+
+
+def _valid_id(value: str) -> bool:
+    return bool(_ID_RE.fullmatch(str(value or "")))
+
+
+def _data_path(rel: str) -> Path:
+    """Resolve a store-owned path and guarantee it stays inside data/ (F2)."""
+    if not isinstance(rel, str) or not rel or rel.startswith("/") or \
+            rel.startswith("\\"):
+        raise ReleaseError("invalid-data-path")
+    base = _STORE.parent.resolve()
+    candidate = (base / rel).resolve()
+    if candidate != base and base not in candidate.parents:
+        raise ReleaseError("data-path-escape")
+    return candidate
+
+
+def _severity_decision(findings: list) -> str:
+    """Re-derive severity using ONLY canonical severity-first semantics."""
+    rows = [f for f in (findings or []) if isinstance(f, dict)]
+    crit = [f for f in rows if f.get("severity") == qg.CRITICAL and
+            f.get("status", qg.FAIL) != qg.SKIPPED]
+    if crit:
+        return qg.BLOCK_RELEASE
+    high = [f for f in rows if f.get("severity") == qg.HIGH and
+            f.get("status", qg.FAIL) != qg.SKIPPED]
+    if high:
+        return qg.HOLD
+    return qg.RELEASE
+
+
+def _decision_allowed(decision: str, findings: list,
+                      critical_codes: list | None = None,
+                      high_codes: list | None = None) -> bool:
+    """No downgrade: a Critical/High finding can never become RELEASE.
+
+    Both the full findings and the stored derived code lists are checked, so
+    tampering with either cannot produce a signed RELEASE with a Critical.
+    """
+    effective = _severity_decision(findings)
+    if critical_codes:
+        effective = qg.BLOCK_RELEASE
+    elif high_codes and effective == qg.RELEASE:
+        effective = qg.HOLD
+    if effective == qg.BLOCK_RELEASE:
+        return decision == qg.BLOCK_RELEASE
+    if effective == qg.HOLD:
+        return decision in (qg.HOLD, qg.BLOCK_RELEASE)
+    return decision in (qg.RELEASE, qg.HOLD, qg.BLOCK_RELEASE)
+
+
+def _finding_codes_ok(manifest: dict) -> bool:
+    findings = [f for f in (manifest.get("findings") or [])
+                if isinstance(f, dict)]
+    crit = [f.get("code") for f in findings if
+            f.get("severity") == qg.CRITICAL and
+            f.get("status", qg.FAIL) != qg.SKIPPED]
+    high = [f.get("code") for f in findings if
+            f.get("severity") == qg.HIGH and
+            f.get("status", qg.FAIL) != qg.SKIPPED]
+    return (crit == list(manifest.get("critical_findings") or []) and
+            high == list(manifest.get("high_findings") or []))
+
+
+def _crash(stage: str) -> None:
+    """Deterministic fault-injection boundary for real process-kill tests."""
+    if os.environ.get(_CRASH_ENV) == stage:
+        os._exit(97)
+
+
 def build_manifest(project: str, artifact_path: str,
                    quality_report: dict, decision: str, channel: str,
                    *, approval_id: str = "", release_id: str = "") -> dict:
     """Build a versioned, schema-validated manifest bound to real evidence."""
     if decision not in (qg.RELEASE, qg.HOLD, qg.BLOCK_RELEASE):
         raise ReleaseError("invalid-release-decision")
-    artifact = config.PROJECTS_DIR / project / artifact_path
+    rid = str(release_id or "") or "rel-" + secrets.token_hex(8)
+    if not _valid_id(rid):
+        raise ReleaseError("invalid-release-id")
+    artifact = _contained_path(project, artifact_path)
     if not artifact.is_file():
         raise ReleaseError("artifact-not-found")
     gate = quality_gate_result(quality_report)
     if gate["decision"] != decision:
         raise ReleaseError("decision-quality-mismatch")
-    version = rel.project_version(config.PROJECTS_DIR / project)
+    findings = list((quality_report or {}).get("findings") or [])
+    if not _decision_allowed(decision, findings):
+        raise ReleaseError("critical-or-high-downgraded-to-release")
+    # Evidence is a real, content-bound file — never just a text path (F3).
+    ev_rel = str((quality_report or {}).get("evidence_path") or
+                 "quality/release-evidence.json")
+    ev = _contained_path(project, ev_rel)
+    if not ev.is_file():
+        raise ReleaseError("evidence-not-found")
+    ev_sha = _sha(ev)
+    ev_bytes = ev.stat().st_size
+    evidence = {"path": ev_rel, "sha256": ev_sha, "bytes": ev_bytes,
+                "id": hashlib.sha256(
+                    (ev_rel + "|" + ev_sha + "|" + str(ev_bytes)).encode()
+                ).hexdigest()[:24], "revision": ev_sha[:16]}
+    project_dir = paths.project_dir(project)
     manifest = {
         "schema": SCHEMA, "project": project,
-        "release_id": release_id or "rel-" + secrets.token_hex(8),
-        "version": version, "artifact_path": artifact_path,
+        "release_id": rid,
+        "version": rel.project_version(project_dir),
+        "artifact_path": artifact_path,
         "artifact_sha256": _sha(artifact),
         "artifact_bytes": artifact.stat().st_size,
         "producer": str((quality_report or {}).get("producer") or
                         "canonical-specialist-engine"),
         "provenance": dict((quality_report or {}).get("provenance") or {}),
         "quality_decision": decision, "quality_reasons": gate["reasons"],
-        "critical_findings": gate["critical"], "high_findings": gate["high"],
-        "evidence": str((quality_report or {}).get("evidence_path") or
-                        "quality/release-evidence.json"),
-        "approval_id": str(approval_id or ""), "channel": str(channel),
+        "findings": findings,
+        "critical_findings": [f.get("code") for f in findings
+                              if isinstance(f, dict) and
+                              f.get("severity") == qg.CRITICAL and
+                              f.get("status", qg.FAIL) != qg.SKIPPED],
+        "high_findings": [f.get("code") for f in findings
+                          if isinstance(f, dict) and
+                          f.get("severity") == qg.HIGH and
+                          f.get("status", qg.FAIL) != qg.SKIPPED],
+        "evidence": evidence, "approval_id": str(approval_id or ""),
+        "channel": str(channel),
         "signature": {"algorithm": "", "key_id": "", "signature": "",
                       "verified": False},
         "limitations": list((quality_report or {}).get("limitations") or []),
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
-    manifest["manifest_sha256"] = _decision_fingerprint({
-        k: v for k, v in manifest.items()
-        if k not in ("manifest_sha256", "signature")})
+    manifest["manifest_sha256"] = _decision_fingerprint(_body(manifest))
     return manifest
+
+
+def _body(manifest: dict) -> dict:
+    return {k: v for k, v in manifest.items()
+            if k not in ("manifest_sha256", "signature")}
 
 
 def quality_gate_result(report: dict) -> dict:
@@ -153,39 +298,79 @@ def quality_gate_result(report: dict) -> dict:
     return qg.gate(report or {})
 
 
+def _evidence_ok(project: str, manifest: dict) -> bool:
+    ev = manifest.get("evidence")
+    if not isinstance(ev, dict):
+        return False
+    try:
+        path = _contained_path(project, str(ev.get("path") or ""))
+    except ReleaseError:
+        return False
+    if not path.is_file():
+        return False
+    sha = _sha(path)
+    size = path.stat().st_size
+    expected_id = hashlib.sha256(
+        ("%s|%s|%s" % (ev.get("path"), sha, size)).encode()).hexdigest()[:24]
+    return (sha == ev.get("sha256") and size == ev.get("bytes") and
+            ev.get("id") == expected_id and
+            ev.get("revision") == sha[:16])
+
+
 def verify_manifest(manifest: dict, project: str,
                     *, require_signature: bool = False,
                     public_key_path: str | None = None,
                     artifact_path: Path | None = None,
-                    check_current_artifact: bool = True) -> dict:
+                    check_current_artifact: bool = True,
+                    check_current_evidence: bool = True) -> dict:
     records = []
     records.append(action_gate.evidence(
         opstatus.PASS if manifest.get("schema") == SCHEMA else opstatus.FAIL,
         "manifest-schema", ""))
     if check_current_artifact:
-        artifact = artifact_path or (config.PROJECTS_DIR / project /
-                                     str(manifest.get("artifact_path") or ""))
-        real = _sha(artifact) if artifact.is_file() else ""
+        try:
+            if artifact_path is not None:
+                # An explicit override is still confined to this project.
+                artifact = _contained_path(project, str(artifact_path))
+            else:
+                artifact = _contained_path(
+                    project, str(manifest.get("artifact_path") or ""))
+            real = _sha(artifact) if artifact.is_file() else ""
+        except (ReleaseError, OSError, ValueError):
+            real = ""
         records.append(action_gate.evidence(
             opstatus.PASS if real and real == manifest.get("artifact_sha256")
             else opstatus.FAIL, "artifact-sha256", ""))
-    if check_current_artifact:
+        try:
+            version_ok = (manifest.get("version") ==
+                          rel.project_version(paths.project_dir(project)))
+        except (PermissionError, FileNotFoundError, ValueError, OSError):
+            version_ok = False
         records.append(action_gate.evidence(
-            opstatus.PASS if manifest.get("version") ==
-            rel.project_version(config.PROJECTS_DIR / project)
-            else opstatus.FAIL, "version-binding", ""))
+            opstatus.PASS if version_ok else opstatus.FAIL,
+            "version-binding", ""))
     records.append(action_gate.evidence(
         opstatus.PASS if manifest.get("quality_decision") == qg.RELEASE
         else opstatus.BLOCKED, "quality-decision", ""))
-    body = {k: v for k, v in manifest.items()
-            if k not in ("manifest_sha256", "signature")}
     records.append(action_gate.evidence(
-        opstatus.PASS if _decision_fingerprint(body) ==
+        opstatus.PASS if _decision_allowed(
+            str(manifest.get("quality_decision") or ""),
+            manifest.get("findings"),
+            manifest.get("critical_findings"),
+            manifest.get("high_findings")) and
+        _finding_codes_ok(manifest) else opstatus.BLOCKED,
+        "severity-gate", ""))
+    records.append(action_gate.evidence(
+        opstatus.PASS if _decision_fingerprint(_body(manifest)) ==
         manifest.get("manifest_sha256") else opstatus.FAIL,
         "manifest-integrity", ""))
+    if check_current_evidence:
+        records.append(action_gate.evidence(
+            opstatus.PASS if _evidence_ok(project, manifest) else opstatus.FAIL,
+            "evidence-content", ""))
     if require_signature:
-        # Never trust the manifest's self-asserted "verified" flag: re-check the
-        # real detached signature with the TRUSTED key on every verification.
+        # Never trust the manifest's self-asserted "verified" flag: re-check
+        # the real detached signature with the TRUSTED key every time.
         sig = manifest.get("signature") or {}
         has_fields = (sig.get("algorithm") == "SHA256-RSA-PKCS1v15" and
                       bool(sig.get("key_id")) and bool(sig.get("signature")))
@@ -203,10 +388,14 @@ def verify_manifest(manifest: dict, project: str,
             "summary": opstatus.summary(records)}
 
 
-def _crash(stage: str) -> None:
-    """Deterministic fault-injection boundary for real process-kill tests."""
-    if os.environ.get("AF_P09_CRASH_AT") == stage:
-        os._exit(97)
+def bind_approval(manifest: dict, token: str) -> dict:
+    """Bind the durable one-shot approval into an UNSIGNED manifest (F4)."""
+    sig = manifest.get("signature") or {}
+    if sig.get("signature"):
+        raise ReleaseError("cannot-bind-approval-after-signing")
+    manifest["approval_id"] = str(token or "")
+    manifest["manifest_sha256"] = _decision_fingerprint(_body(manifest))
+    return manifest
 
 
 def _signing_bytes(manifest: dict) -> bytes:
@@ -246,32 +435,45 @@ def trusted_public_key_path() -> str:
     raise ReleaseError("verification-key-unavailable")
 
 
-def sign_manifest(manifest: dict, *, key_path_env: str,
-                  confirm_token: str, session_id: str,
-                  public_key_path: str = "") -> dict:
-    """Detached RSA-SHA256 signature. Key path comes ONLY from environment."""
-    key = os.environ.get(key_path_env, "")
-    if not key or not Path(key).is_file():
-        raise ReleaseError("signing-key-unavailable")
+def _trusted_actor(session_id: str) -> str:
     principal = panelauth.principal_for_session(session_id)
     if not principal:
         raise ReleaseError("authenticated-session-required")
+    return principal
+
+
+def _approval_for(manifest: dict, session_id: str, actor: str) -> dict:
+    token = str(manifest.get("approval_id") or "")
+    if not token:
+        raise ReleaseError("approval-required")
+    try:
+        approval = gov.get_release_approval(token, manifest["project"])
+    except gov.GovernanceError as exc:
+        raise ReleaseError("approval-required:%s" % exc) from exc
+    expected = {
+        "actor": actor, "session_id": session_id,
+        "release_id": manifest["release_id"],
+        "artifact_sha256": manifest["artifact_sha256"],
+        "evidence_sha256": manifest["evidence"]["sha256"],
+        "version": manifest["version"],
+        "decision": manifest["quality_decision"],
+        "channel": manifest["channel"]}
+    for key, value in expected.items():
+        if approval.get(key) != value:
+            raise ReleaseError("approval-binding-mismatch:" + key)
+    return approval
+
+
+def sign_manifest(manifest: dict, *, key_path_env: str,
+                  session_id: str, public_key_path: str = "") -> dict:
+    """Detached RSA-SHA256 signature; actor + approval come from trusted state."""
+    key = os.environ.get(key_path_env, "")
+    if not key or not Path(key).is_file():
+        raise ReleaseError("signing-key-unavailable")
+    actor = _trusted_actor(session_id)
+    _approval_for(manifest, session_id, actor)
     if verify_manifest(manifest, manifest["project"])["status"] != opstatus.PASS:
         raise ReleaseError("manifest-not-verified")
-    proposal = confirmations.peek(confirm_token, manifest["project"],
-                                  session_id)
-    payload = proposal.get("payload") or {}
-    expected = {"release_id": manifest["release_id"],
-                "artifact_sha256": manifest["artifact_sha256"],
-                "version": manifest["version"],
-                "approval_id": manifest.get("approval_id", ""),
-                "decision": manifest["quality_decision"],
-                "channel": manifest["channel"], "actor": principal}
-    for k, v in expected.items():
-        if payload.get(k) != v:
-            raise ReleaseError("confirmation-binding-mismatch:" + k)
-    # One-shot approval is consumed BEFORE the signing operation.
-    confirmations.consume(confirm_token, manifest["project"], session_id)
     data = _signing_bytes(manifest)
     out_dir = config.PROJECTS_DIR / manifest["project"] / "quality"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -331,45 +533,117 @@ def verify_signature(manifest: dict, public_key_path: str,
             tmp.unlink()
 
 
-def record_release(manifest: dict, *, decision: str,
-                   actor: str, delivery: dict | None = None,
-                   public_key_path: str = "") -> dict:
-    """Append an immutable release record after a successful verdict.
+# ---------------------------------------------------------- pending markers
+def _settle_pending_locked(data: dict) -> None:
+    now = time.time()
+    for row in data["pending"]:
+        if (row.get("state") == "PENDING" and
+                float(row.get("expires") or 0) < now):
+            row["state"] = "EXPIRED"
+            row["settled_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    _save(data)
 
-    The verification key is ALWAYS the trusted operator key; a caller-supplied
-    ``public_key_path`` is ignored so nobody can self-certify a release.
-    """
+
+def _live_pending(data: dict, kind: str) -> list[dict]:
+    now = time.time()
+    return [p for p in data["pending"] if p.get("kind") == kind and
+            p.get("state") == "PENDING" and float(p.get("expires") or 0) >= now]
+
+
+def _begin_pending_locked(data: dict, kind: str, op_id: str,
+                          project: str, **extra) -> dict:
+    for row in data["pending"]:
+        if row.get("id") == op_id and row.get("kind") == kind and \
+                row.get("state") == "PENDING":
+            row["state"] = "EXPIRED"    # stale retry of the same operation
+    row = {"id": op_id, "kind": kind, "project": project, "state": "PENDING",
+           "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+           "expires": time.time() + _PENDING_TTL}
+    row.update(extra)
+    data["pending"].append(row)
+    _save(data)
+    return row
+
+
+def _end_pending_locked(data: dict, op_id: str, state: str) -> None:
+    for row in data["pending"]:
+        if row.get("id") == op_id and row.get("state") == "PENDING":
+            row["state"] = state
+            row["settled_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    _save(data)
+
+
+# ------------------------------------------------------------ release ledger
+def record_release(manifest: dict, *, decision: str, session_id: str,
+                   delivery: dict | None = None,
+                   public_key_path: str = "") -> dict:
+    """Append an immutable release record; actor is SERVER-DERIVED (F4)."""
+    actor = _trusted_actor(session_id)
     if decision != qg.RELEASE:
         raise ReleaseError("only-release-decision-can-be-recorded")
+    if not _valid_id(manifest.get("release_id")):
+        raise ReleaseError("invalid-release-id")
     verify = verify_manifest(manifest, manifest["project"],
                              require_signature=True,
                              public_key_path=trusted_public_key_path())
     if verify["status"] != opstatus.PASS:
         raise ReleaseError("signed-manifest-required")
+    approval = _approval_for(manifest, session_id, actor)
     entry = {"id": manifest["release_id"], "kind": "release",
              "project": manifest["project"], "version": manifest["version"],
              "artifact_path": manifest["artifact_path"],
              "artifact_sha256": manifest["artifact_sha256"],
              "channel": manifest["channel"], "decision": decision,
-             "actor": actor, "delivery": delivery or {},
+             "actor": actor, "actor_trusted": True,
+             "declared_actor": approval.get("actor", ""),
+             "session_id": session_id, "approval_id": approval["token"],
+             "evidence": manifest["evidence"], "delivery": delivery or {},
              "signature": manifest["signature"], "manifest": manifest,
              "history": [{"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                           "action": "released", "actor": actor}]}
     _crash("before-record")
     with _LOCK, _lock():
         data = _load()
+        _settle_pending_locked(data)
         if any(r["id"] == entry["id"] for r in data["releases"]):
             raise ReleaseError("release-replay")
+        if _live_pending(data, "rollback"):
+            raise ReleaseError("rollback-in-progress")
+        _begin_pending_locked(data, "release", entry["id"], entry["project"])
+        artifact = _contained_path(entry["project"], entry["artifact_path"])
+        snap = _data_path("release_artifacts/" + entry["id"] + ".bin")
+        _atomic_write(snap, artifact.read_bytes())
+        entry["snapshot_path"] = str(snap.relative_to(_STORE.parent))
+        entry["snapshot_sha256"] = _sha(snap)
+        # Evidence is snapshotted too, so a later revision cannot invalidate
+        # or silently rewrite an earlier signed release (F3 + F5).
+        ev_snap = _data_path("release_artifacts/" + entry["id"] + ".evidence")
+        ev_file = _contained_path(entry["project"],
+                                  str(entry["evidence"]["path"]))
+        _atomic_write(ev_snap, ev_file.read_bytes())
+        entry["evidence_snapshot_path"] = str(ev_snap.relative_to(
+            _STORE.parent))
+        entry["evidence_snapshot_sha256"] = _sha(ev_snap)
         entry["seq"] = len(data["releases"]) + 1
         data["releases"].append(entry)
+        _end_pending_locked(data, entry["id"], "COMPLETED")
         _save(data)
     _crash("after-record")
     return entry
 
 
-def list_release_records(project: str = "") -> list[dict]:
+def list_all_records(project: str = "") -> list[dict]:
     return [r for r in _load()["releases"]
             if not project or r.get("project") == project]
+
+
+def list_release_records(project: str = "") -> list[dict]:
+    return [r for r in list_all_records(project) if r.get("kind") == "release"]
+
+
+def list_rollback_records(project: str = "") -> list[dict]:
+    return [r for r in list_all_records(project)
+            if str(r.get("kind") or "").startswith("rollback")]
 
 
 def get_release_record(project: str, release_id: str) -> dict:
@@ -380,17 +654,187 @@ def get_release_record(project: str, release_id: str) -> dict:
     return found[-1]
 
 
+def _evidence_snapshot_ok(target: dict) -> bool:
+    ev = (target.get("manifest") or {}).get("evidence") or {}
+    try:
+        snap = _data_path(str(target.get("evidence_snapshot_path") or ""))
+    except ReleaseError:
+        return False
+    if not snap.is_file():
+        return False
+    sha, size = _sha(snap), snap.stat().st_size
+    expected_id = hashlib.sha256(
+        ("%s|%s|%s" % (ev.get("path"), sha, size)).encode()).hexdigest()[:24]
+    return (sha == ev.get("sha256") == target.get(
+        "evidence_snapshot_sha256") and size == ev.get("bytes") and
+        ev.get("id") == expected_id and ev.get("revision") == sha[:16])
+
+
 def rollback_target(project: str, channel: str, current_id: str) -> dict:
-    """Resolve the previous VERIFIED release; never rewrite history."""
+    """READ-ONLY: resolve the previous VERIFIED, signed release."""
     rows = [r for r in list_release_records(project)
             if r.get("channel") == channel and r.get("id") != current_id]
     if not rows:
         raise ReleaseError("no-verified-rollback-target")
-    target = rows[-1]
+    target = sorted(rows, key=lambda r: int(r.get("seq") or 0))[-1]
     verify = verify_manifest(target["manifest"], project,
                              require_signature=True,
                              public_key_path=trusted_public_key_path(),
-                             check_current_artifact=False)
+                             check_current_artifact=False,
+                             check_current_evidence=False)
     if verify["status"] != opstatus.PASS:
         raise ReleaseError("rollback-target-not-verified")
+    snap = _data_path(str(target.get("snapshot_path") or ""))
+    if not snap.is_file() or _sha(snap) != target.get("snapshot_sha256"):
+        raise ReleaseError("rollback-target-tampered")
+    if not _evidence_snapshot_ok(target):
+        raise ReleaseError("rollback-target-evidence-tampered")
     return target
+
+
+def _rollback_done(data: dict, project: str = "", rollback_id: str = "") -> bool:
+    """A PASS rollback or recovery finalizes this project's one-shot op."""
+    for row in data["releases"]:
+        if row.get("result") != "PASS":
+            continue
+        if project and row.get("project") != project:
+            continue
+        if row.get("kind") == "rollback":
+            return True
+        if row.get("kind") == "rollback-recovery" and (
+                not rollback_id or row.get("rollback_id") == rollback_id):
+            return True
+    return False
+
+
+def execute_rollback(project: str, channel: str, current_id: str,
+                     session_id: str, *, destination: str = "",
+                     public_key_path: str = "") -> dict:
+    """Controlled LOCAL restore of a verified previous release.
+
+    No deployment, publish or external/destructive operation is performed.
+    The pre-rollback destination is backed up so the change is recoverable.
+    """
+    actor = _trusted_actor(session_id)
+    target = rollback_target(project, channel, current_id)
+    if _rollback_done(_load(), project=project):
+        raise ReleaseError("rollback-already-executed")
+    dest_rel = destination or str(target["manifest"]["artifact_path"])
+    dest = _contained_path(project, dest_rel)
+    snap = _data_path(str(target["snapshot_path"]))
+    rollback_id = "rb-" + secrets.token_hex(8)
+    if not dest.is_file():
+        raise ReleaseError("rollback-destination-not-found")
+    backup = _data_path("rollback_backups/" + rollback_id + ".bin")
+    backup_sha = ""
+    if dest.is_file():
+        _atomic_write(backup, dest.read_bytes())
+        backup_sha = _sha(backup)
+    with _LOCK, _lock():
+        data = _load()
+        _settle_pending_locked(data)
+        if _live_pending(data, "release"):
+            raise ReleaseError("release-in-progress")
+        if _live_pending(data, "rollback"):
+            raise ReleaseError("rollback-in-progress")
+        if _rollback_done(data, project=project):
+            raise ReleaseError("rollback-already-executed")
+        _begin_pending_locked(
+            data, "rollback", rollback_id, project,
+            target_id=target["id"], destination=dest_rel,
+            backup_path=str(backup.relative_to(_STORE.parent))
+            if backup_sha else "", backup_sha256=backup_sha, actor=actor,
+            session_id=session_id)
+        if backup_sha:
+            _atomic_write(dest, snap.read_bytes())
+        entry = {"id": rollback_id, "kind": "rollback", "project": project,
+                 "channel": channel, "target_id": target["id"],
+                 "target_version": target["version"], "destination": dest_rel,
+                 "snapshot_sha256": target["snapshot_sha256"],
+                 "backup_sha256": backup_sha, "actor": actor,
+                 "actor_trusted": True, "session_id": session_id,
+                 "result": "PASS", "status": opstatus.PASS,
+                 "external_operation": False, "seq": len(data["releases"]) + 1,
+                 "history": [{"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                              "action": "rollback-restored", "actor": actor}]}
+        _crash("before-rollback-record")
+        data["releases"].append(entry)
+        _end_pending_locked(data, rollback_id, "COMPLETED")
+        # Supersede any other rollback marker so a later recovery cannot
+        # restore an old backup over this successful local restore.
+        for pending in data["pending"]:
+            if (pending.get("kind") == "rollback" and
+                    pending.get("id") != rollback_id and
+                    pending.get("state") in ("PENDING", "EXPIRED")):
+                pending["state"] = "SUPERSEDED"
+                pending["settled_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        _save(data)
+    _crash("after-rollback-record")
+    return entry
+
+
+def recover_rollback(project: str, session_id: str) -> list[dict]:
+    """Recover crash-interrupted rollbacks from their durable backups."""
+    actor = _trusted_actor(session_id)
+    recovered = []
+    with _LOCK, _lock():
+        data = _load()
+        finalized = _rollback_done(data, project=project)
+        for row in list(data["pending"]):
+            if row.get("kind") != "rollback" or row.get("project") != project:
+                continue
+            if row.get("state") not in ("PENDING", "EXPIRED"):
+                continue
+            if finalized or _rollback_done(data, project, row["id"]):
+                # This rollback already completed (or was recovered); never
+                # restore its backup a second time.
+                entry = {"id": "rbr-" + secrets.token_hex(8),
+                         "kind": "rollback-recovery", "project": project,
+                         "rollback_id": row["id"], "target_id": row.get(
+                             "target_id", ""), "result": "SUPERSEDED",
+                         "status": opstatus.BLOCKED, "actor": actor,
+                         "actor_trusted": True, "session_id": session_id,
+                         "external_operation": False,
+                         "seq": len(data["releases"]) + 1,
+                         "history": [{"at": time.strftime(
+                             "%Y-%m-%dT%H:%M:%S"),
+                             "action": "rollback-recovery-superseded",
+                             "actor": actor}]}
+                data["releases"].append(entry)
+                row["state"] = "SUPERSEDED"
+                row["settled_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+                recovered.append(entry)
+                continue
+            dest = _contained_path(project, str(row.get("destination") or ""))
+            backup_rel = str(row.get("backup_path") or "")
+            try:
+                backup = _data_path(backup_rel) if backup_rel else None
+            except ReleaseError:
+                backup = None
+            restored = False
+            if backup and backup.is_file() and \
+                    _sha(backup) == row.get("backup_sha256"):
+                if not dest.is_file() or _sha(dest) != row["backup_sha256"]:
+                    _atomic_write(dest, backup.read_bytes())
+                restored = True
+            entry = {"id": "rbr-" + secrets.token_hex(8),
+                     "kind": "rollback-recovery", "project": project,
+                     "rollback_id": row["id"], "target_id": row.get(
+                         "target_id", ""), "result": "PASS" if restored
+                     else "NO_BACKUP", "status": opstatus.PASS if restored
+                     else opstatus.BLOCKED, "actor": actor,
+                     "actor_trusted": True, "session_id": session_id,
+                     "external_operation": False,
+                     "seq": len(data["releases"]) + 1,
+                     "history": [{"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                  "action": "rollback-recovered",
+                                  "actor": actor}]}
+            data["releases"].append(entry)
+            if restored:
+                finalized = True   # subsequent markers are superseded
+            row["state"] = "RECOVERED"
+            row["settled_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            recovered.append(entry)
+        if recovered:
+            _save(data)
+    return recovered
