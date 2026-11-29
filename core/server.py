@@ -1450,9 +1450,14 @@ class Handler(BaseHTTPRequestHandler):
             self._error(404, "request-not-found")
             return
         plan = rec.get("plan") or {}
+        # The one-shot token stays server-side. An empty token means "use the
+        # canonical stored token for this request"; no duplicate proposal is
+        # created and no token is exposed to the browser.
+        token = str(data.get("token") or "") or str(
+            (rec.get("execution") or {}).get("token") or "")
         try:
             out = ri.confirm_execution(
-                rid, str(data.get("token") or ""), actor,
+                rid, token, actor,
                 "execute-bounded-plan",
                 str(data.get("project") or rec.get("project") or ""),
                 str(data.get("goal") or rec.get("goal") or ""),
@@ -2715,7 +2720,7 @@ class Handler(BaseHTTPRequestHandler):
             plan_hash=plan_hash))
 
     def _api_workflow_run(self) -> None:
-        from core import workflow
+        from core import panelauth, workflow
         data = self._read_json()
         if data is None:
             self._error(400, "invalid JSON body")
@@ -2724,9 +2729,12 @@ class Handler(BaseHTTPRequestHandler):
         if not _Name.match(project):
             self._error(400, "پروژه نامعتبر")
             return
+        session = self._cookie(panelauth.SESSION_COOKIE)
         self._workflow_result(workflow.run_stage(
             project, str(data.get("stage") or ""),
-            str(data.get("token") or ""), goal=str(data.get("goal") or "")))
+            str(data.get("token") or ""), goal=str(data.get("goal") or ""),
+            request_id=str(data.get("request_id") or ""),
+            session_id=session))
 
     def _api_workflow_approve(self) -> None:
         from core import workflow

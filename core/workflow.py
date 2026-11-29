@@ -335,8 +335,33 @@ def guard(project: str, stage_id: str, token: str = "") -> dict:
     return {"status": "ok", "ok": True, "wid": rec["id"]}
 
 
+def _consume_workflow_authorization(project: str, wid: str, goal: str,
+                                    request_id: str = "",
+                                    session_id: str = "") -> dict | None:
+    """Consume the canonical one-shot capability BEFORE any stage side effect.
+
+    Workflows with no request-intelligence binding keep their existing gates
+    (legacy, unchanged). A bound workflow MUST consume a valid, unexpired,
+    un-replayed authorization for this exact project/goal/plan/session.
+    """
+    from core import panelauth, request_intelligence as ri
+    rec = get(wid)
+    bound = str(request_id or (rec or {}).get("request_id") or "")
+    if not bound:
+        return None
+    rrec = ri.get(bound)
+    if rrec is None:
+        return {"allowed": False, "reason": "workflow-request-not-found"}
+    actor = panelauth.principal_for_session(session_id) if session_id else ""
+    return ri.consume_execution(bound, project=project,
+                                goal=goal or str((rec or {}).get("goal") or ""),
+                                plan=rrec.get("plan"), session_id=session_id,
+                                actor=actor)
+
+
 def run_stage(project: str, stage_id: str, token: str = "", executor=None,
-              goal: str = "") -> dict:
+              goal: str = "", request_id: str = "",
+              session_id: str = "") -> dict:
     """Execute ONE stage; on success STOP and wait for explicit user review."""
     # Cross-process: guard + claim are one critical section.
     with _stage_lock(project, stage_id):
@@ -346,6 +371,15 @@ def run_stage(project: str, stage_id: str, token: str = "", executor=None,
         if g.get("status") != "ok":
             return g
         wid = g["wid"]
+        # R1: consume the canonical capability AFTER idempotent delivery is
+        # excluded, but BEFORE any claim/executor/model/tool side effect.
+        cap = _consume_workflow_authorization(
+            project, wid, goal, request_id, session_id)
+        if cap is not None and not cap.get("allowed"):
+            return {"status": opstatus.BLOCKED,
+                    "error": "execution-authorization:" +
+                    str(cap.get("reason") or "denied"),
+                    "request_id": cap.get("request_id", "")}
         with _LOCK:
             if wid in _ACTIVE:
                 return {"status": opstatus.BLOCKED,

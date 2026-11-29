@@ -320,3 +320,11 @@ is refused when creating/updating workflow files without `workflow` scope. The
 exact workflow definition is therefore delivered as the tracked template
 `docs/rebuild/ci/phase10.yml.example` (identical content, no secrets). CI run
 result remains **NOT TESTED / BLOCKED by token scope**; no CI PASS is claimed.
+
+## Consolidated final remediation (append-only, 2026-11-29T19:22:42Z)
+- Execution boundary: `/api/workflow/run` and `workflow.run_stage()` now consume the canonical one-shot execution capability BEFORE any claim/executor/model/tool side effect, bound to request_id/project/goal/plan/session. Workflows without an RI binding keep their unchanged legacy gate. Replayed/expired/mismatched/concurrent consumption fails closed and is never restored after failure.
+- Quality evidence: the E2E no longer fabricates `decision=RELEASE` / `quality_score=90`. It runs canonical `quality_gate.evaluate()` and re-verifies the written evidence via new `quality_gate.canonical_release_evidence()`; a genuine HOLD/BLOCK stops the path before manifest/signature/ledger. On this supported local environment real evaluation yields `BLOCK RELEASE` (no test coverage, screenshot blocked), so the E2E honestly records HOLD and no release evidence is manufactured. The producer remains explicitly MOCK.
+- Workspace: a PROPOSED execution confirms the EXISTING stored one-shot token through the server; no second proposal is created and no token is exposed to the browser.
+- API integration: real authenticated handler tests cover intake/plan/approval, execution proposal/confirm, workflow execution with capability consumption, forged-token rejection, and canonical evidence verification. Concurrency test uses four independent processes and passes values as args (forkserver-safe).
+- Verification (exit 0): focused Phase 10 final 7/7 (`p10-final-t8.log` sha256 `12e09224…`), full Python 940/940 (`p10-final-full2.log` sha256 `b10d63b2…`), UI static 26/26, JS 6/6 + 5/5 + 6/6, E2E 6 checks with honest HOLD, `py_compile` exit 0, `git diff --check` clean.
+- NOT TESTED / BLOCKED: CI activation remains BLOCKED (GitHub token lacks workflow scope; template at `docs/rebuild/ci/phase10.yml.example`); live provider/model, browser/device E2E, external publishing and payment/billing NOT TESTED. ADR-014 and ADR-026 unchanged.

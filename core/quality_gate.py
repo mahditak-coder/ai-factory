@@ -275,6 +275,44 @@ def evaluate(project: str, engine: str, do_build: bool = True) -> dict:
     return report
 
 
+def canonical_release_evidence(project: str) -> dict:
+    """Load and RE-VERIFY only evidence actually written by evaluate().
+
+    A caller-supplied ``{"decision": "RELEASE", "quality_score": 90}`` dict has
+    no governed tool receipts, source digests or real findings and is rejected.
+    """
+    from core import paths
+    base = paths.project_dir(project)
+    report_path = base / "quality" / "quality-report.json"
+    evidence_path = base / "quality" / "release-evidence.json"
+    if not report_path.is_file() or not evidence_path.is_file():
+        raise ValueError("canonical-quality-evidence-missing")
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError("canonical-quality-evidence-unreadable") from exc
+    coverage = report.get("coverage") or {}
+    tool_calls = coverage.get("tool_calls") or {}
+    if (not isinstance(report.get("findings"), list) or not report.get("at")
+            or not isinstance(tool_calls.get("reads"), list)
+            or not tool_calls.get("inspect") or not tool_calls.get("tests")
+            or not tool_calls.get("security")
+            or evidence.get("schema") != "afnext-p5-release-evidence-1.0"):
+        raise ValueError("canonical-quality-evidence-incomplete")
+    if (evidence.get("decision") != report.get("decision") or
+            evidence.get("at") != report.get("at") or
+            evidence.get("project") != project):
+        raise ValueError("canonical-quality-evidence-mismatch")
+    decision, reasons = decide(report.get("findings") or [])
+    if report.get("decision") != decision:
+        raise ValueError("canonical-quality-decision-mismatch")
+    return {"report": report, "evidence": evidence,
+            "decision": {"decision": decision, "reasons": reasons},
+            "evidence_path": "quality/release-evidence.json"}
+
+
+
 def gate(report: dict) -> dict:
     """Small, explicit gate used by callers/API: no implicit release."""
     return {"decision": report.get("decision"), "reasons": report.get("reasons"),

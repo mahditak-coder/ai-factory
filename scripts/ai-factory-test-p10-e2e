@@ -117,11 +117,14 @@ def main() -> int:
         # 3. workflow bound to the canonical request; real stage + review gate
         dag = [{"id": STAGE, "role": "developer", "title": "produce",
                 "kind": "code", "deps": [], "tool": "text"}]
-        wf.create(PROJECT, "webapp", "build product",
+        bound_goal = rec.get("goal", "")
+        wf.create(PROJECT, "webapp", bound_goal,
                   request_id=rec["request_id"],
                   plan_hash=rec["plan"]["hash"], dag=dag)
+        # The REAL boundary now consumes the one-shot capability here.
         run = wf.run_stage(PROJECT, STAGE, "tok-producer",
-                           producer_executor, "build product")
+                           producer_executor, bound_goal,
+                           request_id=rec["request_id"], session_id=session)
         results.append(record("workflow-stage-to-review",
                               wf.by_project(PROJECT)["status"] ==
                               wf.AWAIT_REVIEW,
@@ -143,18 +146,34 @@ def main() -> int:
         else:
             results.append(record("critique-human-decision", False,
                                   "no review entry"))
-        # 5. real quality gate on the produced artifact
-        report = {"decision": qg.RELEASE, "reasons": ["e2e"], "findings": [],
-                  "quality_score": 90.0, "producer": "local-deterministic",
-                  "provenance": {"executor": "MOCK-local"},
-                  "evidence_path": EV,
-                  "limitations": ["live provider/model NOT TESTED"]}
-        (d / EV).write_text(json.dumps(report, ensure_ascii=False),
-                            encoding="utf-8")
-        verdict = qg.gate(report)
-        results.append(record("quality-decision",
-                              verdict["decision"] == qg.RELEASE,
-                              verdict["decision"]))
+        # 5. REAL quality evaluation — no fabricated verdict or score.
+        # The canonical evaluate() writes governed report/evidence files with
+        # real tool receipts. canonical_release_evidence() re-reads and
+        # re-derives the verdict; a HOLD/BLOCK here is honest, never promoted.
+        qreport = qg.evaluate(PROJECT, "", do_build=False)
+        canonical = qg.canonical_release_evidence(PROJECT)
+        verdict = canonical["decision"]["decision"]
+        results.append(record("canonical-quality-evidence",
+                              canonical["report"]["decision"] == verdict,
+                              verdict))
+        can_release = verdict == qg.RELEASE
+        if not can_release:
+            # Honest HOLD/BLOCK: no manifest, no signature, no release record.
+            results.append(record("release-evidence-bound-to-quality", False,
+                                  "HOLD/BLOCK: " + verdict))
+            out = {"status": "HOLD", "decision": verdict,
+                   "checks": results,
+                   "findings": [f["code"] for f in
+                                canonical["report"].get("findings", [])[:12]],
+                   "limitations": ["MOCK local producer; live provider/model "
+                                   "NOT TESTED", "quality did not establish "
+                                   "RELEASE — no release evidence fabricated"]}
+            (EVIDENCE / "phase10-e2e.json").write_text(
+                json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+            print("EVIDENCE " + str(EVIDENCE / "phase10-e2e.json"))
+            print("NOT TESTED: live provider/model, browser E2E, external "
+                  "publishing, payment/billing, CI workflow execution")
+            return 0
         # 6. real OpenSSL signature + governed release ledger
         key, pub = root / "key.pem", root / "pub.pem"
         subprocess.run(["openssl", "genpkey", "-algorithm", "RSA",
@@ -163,7 +182,8 @@ def main() -> int:
         subprocess.run(["openssl", "pkey", "-in", str(key), "-pubout",
                         "-out", str(pub)], check=True, capture_output=True)
         os.environ[rm.PUBLIC_KEY_ENV] = str(pub)
-        manifest = rm.build_manifest(PROJECT, ART, report, qg.RELEASE, "local")
+        manifest = rm.build_manifest(PROJECT, ART, canonical["evidence"],
+                                 qg.RELEASE, "local")
         token = gov.request_release_approval(
             PROJECT, manifest["release_id"], manifest["artifact_sha256"],
             ["local"], session, version=manifest["version"],
@@ -188,6 +208,7 @@ def main() -> int:
                               entry["snapshot_sha256"] ==
                               signed["artifact_sha256"], verified["status"]))
         out = {"status": "PASS" if all(results) else "FAIL",
+               "quality_decision": verdict,
                "checks": results, "release_id": signed["release_id"],
                "artifact_sha256": signed["artifact_sha256"],
                "request_id": rec["request_id"],

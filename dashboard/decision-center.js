@@ -88,15 +88,14 @@
       if (state === "AUTHORIZED") {
         say("اجرای محدود مجاز است — مرحله بعدی اجرای برنامه است.");
       } else if (state === "PROPOSED") {
-        say("در انتظار تأیید نهایی اجرا — تا تأیید، هیچ کاری اجرا نمیشود.");
-        actions.appendChild(button("تأیید اجرای محدود", async function () {
-          const p = await post("/api/requests/execution/proposal", {
+        say("اجازهٔ اجرا پیشنهاد شده است — با تأیید صریح شما مصرف میشود؛ "
+          + "درخواست تازه ایجاد نمیشود.");
+        // The server holds the exact stored one-shot token. Confirm the
+        // EXISTING proposal only; never mint a second proposal or expose a
+        // token to the browser.
+        actions.appendChild(button("تأیید اجرای محدود", function () {
+          return post("/api/requests/execution/confirm", {
             request_id: rec.request_id, project: project
-          });
-          const token = p.proposal && p.proposal.confirm_token;
-          if (!token) throw new Error("confirmation-unavailable");
-          await post("/api/requests/execution/confirm", {
-            request_id: rec.request_id, token: token, project: project
           });
         }, "wsdc-btn approve"));
       } else {
