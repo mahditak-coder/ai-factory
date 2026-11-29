@@ -137,6 +137,40 @@ def _rollback_race_worker(root, session, current_id, hook, barrier_dir, queue):
         queue.put("ERR:" + type(exc).__name__ + ":" + str(exc)[:140])
 
 
+def _lock_holding_writer(root, marker, barrier_dir, queue):
+    _repoint(root)
+    Path(marker).write_text("held", encoding="utf-8")
+    with rm.destination_lock(PROJECT, ART):
+        queue.put("acquired")
+        _wait_barrier(Path(barrier_dir))
+    Path(marker).unlink()
+    queue.put("released")
+
+
+def _rollback_lock_worker(root, session, current_id, marker, queue):
+    _repoint(root)
+    session = _child_session(session)
+    queue.put("started")
+    rm._HOOKS["rollback-before-restore"] = lambda: queue.put(
+        "marker:" + str(Path(marker).exists()))
+    try:
+        rm.execute_rollback(PROJECT, "local", current_id, session)
+        queue.put("ok")
+    except Exception as exc:  # noqa: BLE001
+        queue.put("ERR:" + type(exc).__name__ + ":" + str(exc)[:140])
+
+
+def _recovery_race_worker(root, session, barrier_dir, queue):
+    _repoint(root)
+    session = _child_session(session)
+    rm._HOOKS["recovery-classified"] = lambda: _wait_barrier(Path(barrier_dir))
+    try:
+        rows = rm.recover_rollback(PROJECT, session)
+        queue.put("ok:" + (rows[0]["result"] if rows else "none"))
+    except Exception as exc:  # noqa: BLE001
+        queue.put("ERR:" + type(exc).__name__ + ":" + str(exc)[:140])
+
+
 def _mutate_worker(root, barrier_dir, queue, kind):
     d = Path(root) / "projects" / PROJECT
 
@@ -1523,6 +1557,121 @@ rm.execute_rollback("p09", "local", os.environ["AF_CURRENT_ID"], s)
                    if p["kind"] == "rollback"][0]
         self.assertEqual(pending["conflict"]["reason"],
                          "content-changed-before-restore")
+
+    # -------------------------------------------------- R4 destination lock
+    def test_76_cooperating_writer_serializes_with_rollback(self):
+        first = self._signed()
+        self._record(first)
+        self.artifact.write_text("second\n", encoding="utf-8")
+        self._write_evidence("ev2\n")
+        second = self._signed()
+        self._record(second)
+        marker = self.root / "writer-held"
+        barrier = _barrier_dir(self.root, "r4-lock-order")
+        queue = multiprocessing.Queue()
+        writer = multiprocessing.Process(
+            target=_lock_holding_writer,
+            args=(str(self.root), str(marker), str(barrier), queue))
+        worker = multiprocessing.Process(
+            target=_rollback_lock_worker,
+            args=(str(self.root), self.session, second["release_id"],
+                  str(marker), queue))
+        writer.start()
+        self.assertEqual(queue.get(timeout=60), "acquired")
+        worker.start()
+        self.assertEqual(queue.get(timeout=60), "started")
+        _signal_barrier(barrier, lambda: None)
+        out = [queue.get(timeout=60) for _ in range(3)]
+        worker.join(timeout=60)
+        writer.join(timeout=60)
+        self.assertIn("marker:False", out, out)   # lock was held until release
+        self.assertIn("ok", out, out)
+        self.assertEqual(len([r for r in rm.list_rollback_records(PROJECT)
+                              if r.get("result") == "PASS"]), 1)
+        self.assertEqual(rm._sha(self.artifact), first["artifact_sha256"])
+
+    def test_77_uncooperative_writer_racing_recovery_conflicts(self):
+        first = self._signed()
+        self._record(first)
+        self.artifact.write_text("second\n", encoding="utf-8")
+        self._write_evidence("ev2\n")
+        second = self._signed()
+        self._record(second)
+        child = self._crash_rollback_child("before-rollback-record",
+                                          second["release_id"])
+        self.assertEqual(child.returncode, 97, child.stderr[:2000])
+        barrier = _barrier_dir(self.root, "r4-recovery-race")
+        queue = multiprocessing.Queue()
+        recoverer = multiprocessing.Process(
+            target=_recovery_race_worker,
+            args=(str(self.root), self.session, str(barrier), queue))
+        mutator = multiprocessing.Process(
+            target=_mutate_worker,
+            args=(str(self.root), str(barrier), queue, "destination"))
+        recoverer.start()
+        mutator.start()
+        out = [queue.get(timeout=60) for _ in range(2)]
+        recoverer.join(timeout=60)
+        mutator.join(timeout=60)
+        self.assertTrue(any("ok:CONFLICT" in o for o in out), out)
+        self.assertEqual(self.artifact.read_text(), "MUTATED-DESTINATION\n")
+        self.assertEqual(len([r for r in rm.list_rollback_records(PROJECT)
+                              if r.get("result") == "PASS"]), 0)
+
+    def _crash_recovery_child(self, crash_at):
+        script = self.root / ("rb_recover_%s.py" % crash_at.replace("-", "_"))
+        script.write_text('''import os
+from pathlib import Path
+import core.config as c
+import core.panelauth as pa, time
+from core import release_manifest as rm
+root = Path(os.environ["AF_P09_ROOT"])
+c.PROJECT_ROOT = root
+c.PROJECTS_DIR = root / "projects"
+rm._STORE = root / "data" / "release_ledger.json"
+os.environ["AF_RELEASE_PUBLIC_KEY"] = str(root / "pub.pem")
+s = os.environ["AF_P09_SESSION"]
+pa._sessions[s] = {"exp": time.time()+86400, "csrf": "c",
+                   "created": time.time()}
+rm.recover_rollback("p09", s)
+''', encoding="utf-8")
+        return subprocess.run([sys.executable, str(script)], env=dict(
+            self.env, AF_P09_ROOT=str(self.root),
+            AF_P09_SESSION=self.session, AF_P09_CRASH_AT=crash_at),
+            capture_output=True, text=True, timeout=60)
+
+    def test_78_crash_during_recovery_releases_lock_and_recovers(self):
+        first = self._signed()
+        self._record(first)
+        self.artifact.write_text("second\n", encoding="utf-8")
+        self._write_evidence("ev2\n")
+        second = self._signed()
+        self._record(second)
+        child = self._crash_rollback_child("before-rollback-record",
+                                          second["release_id"])
+        self.assertEqual(child.returncode, 97, child.stderr[:2000])
+        crashed = self._crash_recovery_child("during-recovery")
+        self.assertEqual(crashed.returncode, 97, crashed.stderr[:2000])
+        self.assertEqual(len([r for r in rm.list_rollback_records(PROJECT)
+                              if r.get("result") == "PASS"]), 0)
+        # A fresh process reacquires the OS-released destination lock.
+        rows = rm.recover_rollback(PROJECT, self.session)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["result"], "PASS")
+        self.assertEqual(rows[0]["destination_state"], "POST_RESTORE")
+        self.assertEqual(self.artifact.read_text(), "second\n")
+
+    def test_79_lock_file_is_stable_and_scoped_per_destination(self):
+        dest = rm._contained_path(PROJECT, ART)
+        p1 = rm._destination_lock_path(dest)
+        p2 = rm._destination_lock_path(dest)
+        self.assertEqual(p1, p2)
+        self.assertTrue(str(p1).startswith(str(rm._STORE.parent)))
+        # The public context manager is usable by external cooperating writers.
+        with rm.destination_lock(PROJECT, ART):
+            self.assertTrue(p1.exists())
+        with rm.destination_lock(PROJECT, ART):
+            pass
 
     def test_66_successful_paths_are_byte_for_byte_identical(self):
         m = self._signed()

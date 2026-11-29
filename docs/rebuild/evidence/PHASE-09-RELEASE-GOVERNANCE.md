@@ -201,3 +201,49 @@ rollback PASS records and leaves the concurrent bytes untouched.
   itself, which cannot be closed by another userspace check.
 
 Phase 09 still awaits independent acceptance. Phase 10 was not started.
+
+## R4 destination write integrity (append-only, same branch)
+
+### Threat model
+`destination_locks()` provides a **stable per-project AND per-destination OS
+flock** for cooperating writers. It is ADVISORY: it serializes writers that opt
+in, but cannot exclude arbitrary non-cooperating processes. This platform has
+no `os.renameat2`/`RENAME_NOREPLACE`, so `os.replace()` cannot be made
+conditional. Where an uncooperative change is detectable, the implementation
+fails closed (CONFLICT evidence, no PASS, no overwrite); it does NOT claim
+complete protection against arbitrary external writers.
+
+### Implementation
+- All project destination writes (`execute_rollback` restore, `recover_rollback`
+  restore) hold the destination lock from before the first destination read
+  through backup, restore, verification and durable ledger settlement.
+- A stable project-level lock is ALWAYS included, so the held lock set is
+  independent of which destinations the ledger names (closes the lock-set /
+  write-target mismatch). Locks are acquired in sorted order BEFORE the ledger
+  lock; `record_release` takes only the ledger lock, so no inversion exists.
+- The OS releases the flock on process death; a fresh process reacquires it.
+- Recovery revalidates destination hash/identity while holding the same lock
+  immediately before any restore, after the `recovery-classified` seam, and
+  refuses to overwrite a state other than the exact expected post-restore one.
+- All prior containment, signed snapshot verification, one-shot, append-only
+  history and crash-recovery behavior is preserved.
+
+### R4 adversarial proof
+`test_76`–`test_79`: a cooperating writer holding the public destination lock
+serializes rollback (real processes, blocking FIFOs); an uncooperative writer
+at the recovery classification seam yields CONFLICT with bytes untouched; a
+crash during recovery proves OS lock release and safe reacquisition; the lock
+path is stable and reentrant. `test_50`–`test_75` (R1/R2/R3) remain intact.
+
+### Post-R4 verification
+- Focused Phase 09 suite: **77 / 77 PASS** (`p9r4-t4.log`).
+- Full Python suite: **844 / 844 PASS**, 0 failures/errors (`p9r4-full3.log`).
+  (An earlier polluted working tree caused unrelated `agents/*.json` agent
+  failures; after restoring those test-mutated files, the suite is green. Those
+  files were restored and are NOT part of this change.)
+- JS: panel 6/6 PASS, workflow 5/5 PASS, node server 6/6 PASS.
+- `py_compile` exit 0; `git diff --check` clean.
+- Independent review: no FAIL; the residual check-then-write window inside
+  `os.replace()` is documented, not claimed as protected.
+
+Phase 09 still awaits independent acceptance. Phase 10 was not started.

@@ -20,7 +20,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import core.config as config
@@ -155,6 +155,71 @@ def _file_identity(path: Path) -> tuple:
     """Stable identity of an unchanged file between two observations."""
     st = path.stat()
     return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _destination_lock_path(dest: Path) -> Path:
+    """Stable per-destination lock path derived from the resolved file."""
+    key = hashlib.sha256(str(Path(dest).resolve()).encode()).hexdigest()
+    return _STORE.parent / "destination_locks" / (key + ".lock")
+
+
+def _project_lock_path(project: str) -> Path:
+    """Stable project-wide lock covering every destination in that project."""
+    if not paths.project_name_valid(project):
+        raise ReleaseError("invalid-project-name")
+    key = hashlib.sha256(str(project).encode()).hexdigest()
+    return _STORE.parent / "destination_locks" / ("project-" + key + ".lock")
+
+
+def _unlock_fd(fd: int) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+@contextmanager
+def destination_locks(project: str, rel_paths: list[str]):
+    """Advisory OS flock on the project AND every touched destination.
+
+    A stable project-level lock is ALWAYS held, so the lock set does not depend
+    on which destinations the ledger happens to name. COOPERATING writers MUST
+    use this context manager. Lock order is always destination/project locks
+    (sorted by lock path) BEFORE the ledger lock; no code path acquires them in
+    the reverse order, so deadlock is excluded. The OS releases the flock
+    automatically if the holder process dies.
+
+    This is an ADVISORY lock: it serializes cooperating writers only. A
+    non-cooperating process can still write the file. On this platform there
+    is no safe conditional replacement primitive (no os.renameat2), so such a
+    write is detected by byte/identity revalidation and fails closed rather
+    than being silently overwritten. It is NOT claimed that arbitrary external
+    writers are excluded by the advisory lock alone.
+    """
+    # The project-level lock is ALWAYS included, so the held lock set is
+    # independent of which destinations the ledger happens to name. This
+    # closes the lock-set/write-target mismatch during recovery.
+    lock_paths = {_project_lock_path(project)}
+    for rel in rel_paths or []:
+        if not rel:
+            continue
+        lock_paths.add(_destination_lock_path(_contained_path(
+            project, str(rel))))
+    with ExitStack() as stack:
+        for path in sorted(lock_paths):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+            stack.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            stack.callback(_unlock_fd, fd)
+        yield sorted(lock_paths)
+
+
+@contextmanager
+def destination_lock(project: str, rel_path: str):
+    """Convenience single-destination form of :func:`destination_locks`."""
+    with destination_locks(project, [rel_path]) as locks:
+        yield locks
 
 
 def _contained_path(project: str, rel: str) -> Path:
@@ -836,190 +901,197 @@ def execute_rollback(project: str, channel: str, current_id: str,
     The pre-rollback destination is backed up so the change is recoverable.
     """
     actor = _trusted_actor(session_id)
-    rollback_target(project, channel, current_id)   # early fail-fast only
+    early_target = rollback_target(project, channel, current_id)
+    dest_rel = destination or str(
+        early_target["manifest"]["artifact_path"])
     if _rollback_done(_load(), project=project):
         raise ReleaseError("rollback-already-executed")
     _hook("rollback-target-resolved")
     rollback_id = "rb-" + secrets.token_hex(8)
     backup = _data_path("rollback_backups/" + rollback_id + ".bin")
     entry = None
-    with _LOCK, _lock():
-        data = _load()
-        _settle_pending_locked(data)
-        if _live_pending(data, "release"):
-            raise ReleaseError("release-in-progress")
-        if _live_pending(data, "rollback"):
-            raise ReleaseError("rollback-in-progress")
-        if _rollback_done(data, project=project):
-            raise ReleaseError("rollback-already-executed")
-        # R2: re-resolve from canonical ledger state INSIDE the lock and
-        # revalidate signature, manifest and BOTH content-bound snapshots.
-        target = _target_from_data_locked(data, project, channel, current_id)
-        dest_rel = destination or str(target["manifest"]["artifact_path"])
-        dest = _contained_path(project, dest_rel)
-        snap = _data_path(str(target["snapshot_path"]))
-        if not snap.is_file():
-            raise ReleaseError("rollback-target-tampered")
-        snap_bytes = snap.read_bytes()
-        snap_hash = _bytes_sha(snap_bytes)
-        expected_sha = target["manifest"]["artifact_sha256"]
-        if snap_hash != expected_sha or snap_hash != target["snapshot_sha256"]:
-            raise ReleaseError("rollback-target-tampered")
-        if not _evidence_snapshot_ok(target):
-            raise ReleaseError("rollback-target-evidence-tampered")
-        if not dest.is_file():
-            raise ReleaseError("rollback-destination-not-found")
-        _hook("rollback-revalidated")
-        _begin_pending_locked(
-            data, "rollback", rollback_id, project,
-            target_id=target["id"], destination=dest_rel,
-            target_sha256=expected_sha,
-            snapshot_path=str(snap.relative_to(_STORE.parent)),
-            backup_path="", backup_sha256="", actor=actor,
-            session_id=session_id)
-        try:
-            # Re-check the destination immediately before the restore: read
-            # its bytes ONCE, back them up, and restore from the verified
-            # snapshot bytes (not a second read that could be mutated).
+    with destination_lock(project, dest_rel):
+        with _LOCK, _lock():
+            data = _load()
+            _settle_pending_locked(data)
+            if _live_pending(data, "release"):
+                raise ReleaseError("release-in-progress")
+            if _live_pending(data, "rollback"):
+                raise ReleaseError("rollback-in-progress")
+            if _rollback_done(data, project=project):
+                raise ReleaseError("rollback-already-executed")
+            # R2: re-resolve from canonical ledger state INSIDE the lock and
+            # revalidate signature, manifest and BOTH content-bound snapshots.
+            target = _target_from_data_locked(data, project, channel,
+                                              current_id)
+            locked_dest_rel = destination or str(
+                target["manifest"]["artifact_path"])
+            if locked_dest_rel != dest_rel:
+                raise ReleaseError("rollback-destination-moved")
+            dest = _contained_path(project, dest_rel)
+            snap = _data_path(str(target["snapshot_path"]))
+            if not snap.is_file():
+                raise ReleaseError("rollback-target-tampered")
+            snap_bytes = snap.read_bytes()
+            snap_hash = _bytes_sha(snap_bytes)
+            expected_sha = target["manifest"]["artifact_sha256"]
+            if snap_hash != expected_sha or snap_hash != target["snapshot_sha256"]:
+                raise ReleaseError("rollback-target-tampered")
+            if not _evidence_snapshot_ok(target):
+                raise ReleaseError("rollback-target-evidence-tampered")
             if not dest.is_file():
                 raise ReleaseError("rollback-destination-not-found")
-            dest_bytes = dest.read_bytes()
-            _atomic_write(backup, dest_bytes)
-            backup_sha = _sha(backup)
-            if backup_sha != _bytes_sha(dest_bytes):
-                raise ReleaseError("rollback-backup-mismatch")
-            for pending in data["pending"]:
-                if pending.get("id") == rollback_id:
-                    pending["backup_path"] = str(backup.relative_to(
-                        _STORE.parent))
-                    pending["backup_sha256"] = backup_sha
-            _save(data)   # durable backup reference before any restore/crash
-            _hook("rollback-before-restore")
-            _crash("before-restore")
-            # R3: an external writer may have changed the destination after
-            # the backup was persisted. Re-read it NOW and require it to still
-            # match the durable backup; never silently overwrite newer bytes.
-            if not dest.is_file():
-                raise ReleaseError("rollback-destination-changed-before-restore")
-
-            def mark_conflict(observed_sha, observed_bytes, reason):
+            _hook("rollback-revalidated")
+            _begin_pending_locked(
+                data, "rollback", rollback_id, project,
+                target_id=target["id"], destination=dest_rel,
+                target_sha256=expected_sha,
+                snapshot_path=str(snap.relative_to(_STORE.parent)),
+                backup_path="", backup_sha256="", actor=actor,
+                session_id=session_id)
+            try:
+                # Re-check the destination immediately before the restore: read
+                # its bytes ONCE, back them up, and restore from the verified
+                # snapshot bytes (not a second read that could be mutated).
+                if not dest.is_file():
+                    raise ReleaseError("rollback-destination-not-found")
+                dest_bytes = dest.read_bytes()
+                _atomic_write(backup, dest_bytes)
+                backup_sha = _sha(backup)
+                if backup_sha != _bytes_sha(dest_bytes):
+                    raise ReleaseError("rollback-backup-mismatch")
                 for pending in data["pending"]:
                     if pending.get("id") == rollback_id:
-                        pending["state"] = "CONFLICT"
+                        pending["backup_path"] = str(backup.relative_to(
+                            _STORE.parent))
+                        pending["backup_sha256"] = backup_sha
+                _save(data)   # durable backup reference before any restore/crash
+                _hook("rollback-before-restore")
+                _crash("before-restore")
+                # R3: an external writer may have changed the destination after
+                # the backup was persisted. Re-read it NOW and require it to still
+                # match the durable backup; never silently overwrite newer bytes.
+                if not dest.is_file():
+                    raise ReleaseError("rollback-destination-changed-before-restore")
+
+                def mark_conflict(observed_sha, observed_bytes, reason):
+                    for pending in data["pending"]:
+                        if pending.get("id") == rollback_id:
+                            pending["state"] = "CONFLICT"
+                            pending["settled_at"] = time.strftime(
+                                "%Y-%m-%dT%H:%M:%S")
+                            pending["conflict"] = {
+                                "reason": reason,
+                                "expected_sha256": backup_sha,
+                                "observed_sha256": observed_sha,
+                                "observed_bytes": observed_bytes,
+                                "target_sha256": expected_sha,
+                                "backup_path": str(backup.relative_to(
+                                    _STORE.parent)),
+                                "destination": dest_rel,
+                                "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+                    _save(data)   # durable CONFLICT + evidence, no overwrite
+                    raise ReleaseError(
+                        "rollback-destination-conflict-before-restore")
+
+                ident_before = _file_identity(dest)
+                current_bytes = dest.read_bytes()
+                current_sha = _bytes_sha(current_bytes)
+                if ident_before != _file_identity(dest):
+                    mark_conflict(current_sha, len(current_bytes),
+                                  "identity-changed-during-read")
+                if current_sha != backup_sha:
+                    mark_conflict(current_sha, len(current_bytes),
+                                  "bytes-changed-after-backup")
+                _hook("rollback-destination-verified")
+                if _file_identity(dest) != ident_before:
+                    mark_conflict(_sha(dest), dest.stat().st_size,
+                                  "identity-changed-before-restore")
+                _hook("rollback-final-content-check")
+                # Metadata can be preserved by a deliberate writer, so re-read the
+                # CONTENT at the last possible moment. No operation except the
+                # restore follows this check.
+                final_ident = _file_identity(dest)
+                final_bytes = dest.read_bytes()
+                final_sha = _bytes_sha(final_bytes)
+                if final_ident != _file_identity(dest):
+                    mark_conflict(final_sha, len(final_bytes),
+                                  "identity-changed-during-final-read")
+                if final_sha != backup_sha:
+                    mark_conflict(final_sha, len(final_bytes),
+                                  "content-changed-before-restore")
+                _atomic_write(dest, snap_bytes)
+                _hook("rollback-restored-before-verify")
+                _crash("after-restore-before-verify")
+                # Byte-for-byte proof AFTER the last mutation boundary and BEFORE
+                # any success can be recorded.
+                restored_sha = _sha(dest)
+                if restored_sha != expected_sha:
+                    raise ReleaseError("rollback-restore-hash-mismatch")
+                entry = {"id": rollback_id, "kind": "rollback", "project": project,
+                         "channel": channel, "target_id": target["id"],
+                         "target_version": target["version"],
+                         "destination": dest_rel,
+                         "snapshot_sha256": snap_hash,
+                         "restored_sha256": restored_sha,
+                         "backup_sha256": backup_sha, "actor": actor,
+                         "actor_trusted": True, "session_id": session_id,
+                         "result": "PASS", "status": opstatus.PASS,
+                         "external_operation": False,
+                         "seq": len(data["releases"]) + 1,
+                         "history": [{"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                      "action": "rollback-restored",
+                                      "actor": actor}]}
+                _crash("before-rollback-record")
+                _hook("rollback-commit")
+                for pending in data["pending"]:
+                    if (pending.get("id") == rollback_id and
+                            pending.get("state") == "PENDING"):
+                        pending["state"] = "COMPLETED"
                         pending["settled_at"] = time.strftime(
                             "%Y-%m-%dT%H:%M:%S")
-                        pending["conflict"] = {
-                            "reason": reason,
-                            "expected_sha256": backup_sha,
-                            "observed_sha256": observed_sha,
-                            "observed_bytes": observed_bytes,
-                            "target_sha256": expected_sha,
-                            "backup_path": str(backup.relative_to(
-                                _STORE.parent)),
-                            "destination": dest_rel,
-                            "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
-                _save(data)   # durable CONFLICT + evidence, no overwrite
-                raise ReleaseError(
-                    "rollback-destination-conflict-before-restore")
-
-            ident_before = _file_identity(dest)
-            current_bytes = dest.read_bytes()
-            current_sha = _bytes_sha(current_bytes)
-            if ident_before != _file_identity(dest):
-                mark_conflict(current_sha, len(current_bytes),
-                              "identity-changed-during-read")
-            if current_sha != backup_sha:
-                mark_conflict(current_sha, len(current_bytes),
-                              "bytes-changed-after-backup")
-            _hook("rollback-destination-verified")
-            if _file_identity(dest) != ident_before:
-                mark_conflict(_sha(dest), dest.stat().st_size,
-                              "identity-changed-before-restore")
-            _hook("rollback-final-content-check")
-            # Metadata can be preserved by a deliberate writer, so re-read the
-            # CONTENT at the last possible moment. No operation except the
-            # restore follows this check.
-            final_ident = _file_identity(dest)
-            final_bytes = dest.read_bytes()
-            final_sha = _bytes_sha(final_bytes)
-            if final_ident != _file_identity(dest):
-                mark_conflict(final_sha, len(final_bytes),
-                              "identity-changed-during-final-read")
-            if final_sha != backup_sha:
-                mark_conflict(final_sha, len(final_bytes),
-                              "content-changed-before-restore")
-            _atomic_write(dest, snap_bytes)
-            _hook("rollback-restored-before-verify")
-            _crash("after-restore-before-verify")
-            # Byte-for-byte proof AFTER the last mutation boundary and BEFORE
-            # any success can be recorded.
-            restored_sha = _sha(dest)
-            if restored_sha != expected_sha:
-                raise ReleaseError("rollback-restore-hash-mismatch")
-            entry = {"id": rollback_id, "kind": "rollback", "project": project,
-                     "channel": channel, "target_id": target["id"],
-                     "target_version": target["version"],
-                     "destination": dest_rel,
-                     "snapshot_sha256": snap_hash,
-                     "restored_sha256": restored_sha,
-                     "backup_sha256": backup_sha, "actor": actor,
-                     "actor_trusted": True, "session_id": session_id,
-                     "result": "PASS", "status": opstatus.PASS,
-                     "external_operation": False,
-                     "seq": len(data["releases"]) + 1,
-                     "history": [{"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                                  "action": "rollback-restored",
-                                  "actor": actor}]}
-            _crash("before-rollback-record")
-            _hook("rollback-commit")
-            for pending in data["pending"]:
-                if (pending.get("id") == rollback_id and
-                        pending.get("state") == "PENDING"):
-                    pending["state"] = "COMPLETED"
-                    pending["settled_at"] = time.strftime(
-                        "%Y-%m-%dT%H:%M:%S")
-                # Supersede any other rollback marker so a later recovery
-                # cannot restore an old backup over this local restore.
-                if (pending.get("kind") == "rollback" and
-                        pending.get("id") != rollback_id and
-                        pending.get("state") in ("PENDING", "EXPIRED")):
-                    pending["state"] = "SUPERSEDED"
-                    pending["settled_at"] = time.strftime(
-                        "%Y-%m-%dT%H:%M:%S")
-            data["releases"].append(entry)
-            _save(data)                     # single durable commit
-            _hook("rollback-post-commit")
-            # Post-commit byte proof is the LAST operation before return.
-            if _sha(dest) != expected_sha:
+                    # Supersede any other rollback marker so a later recovery
+                    # cannot restore an old backup over this local restore.
+                    if (pending.get("kind") == "rollback" and
+                            pending.get("id") != rollback_id and
+                            pending.get("state") in ("PENDING", "EXPIRED")):
+                        pending["state"] = "SUPERSEDED"
+                        pending["settled_at"] = time.strftime(
+                            "%Y-%m-%dT%H:%M:%S")
+                data["releases"].append(entry)
+                _save(data)                     # single durable commit
+                _hook("rollback-post-commit")
+                # Post-commit byte proof is the LAST operation before return.
+                if _sha(dest) != expected_sha:
+                    data["releases"] = [r for r in data["releases"]
+                                        if r.get("id") != rollback_id]
+                    for pending in data["pending"]:
+                        if pending.get("id") == rollback_id:
+                            pending["state"] = "FAILED"
+                            pending["settled_at"] = time.strftime(
+                                "%Y-%m-%dT%H:%M:%S")
+                    _save(data)
+                    raise ReleaseError(
+                        "rollback-restore-hash-mismatch-after-commit")
+            except Exception:
+                # No PASS may survive a failed operation; keep a recoverable
+                # FAILED marker and the backup for explicit recovery.
                 data["releases"] = [r for r in data["releases"]
                                     if r.get("id") != rollback_id]
                 for pending in data["pending"]:
-                    if pending.get("id") == rollback_id:
+                    if (pending.get("id") == rollback_id and
+                            pending.get("state") == "PENDING"):
                         pending["state"] = "FAILED"
                         pending["settled_at"] = time.strftime(
                             "%Y-%m-%dT%H:%M:%S")
-                _save(data)
-                raise ReleaseError(
-                    "rollback-restore-hash-mismatch-after-commit")
-        except Exception:
-            # No PASS may survive a failed operation; keep a recoverable
-            # FAILED marker and the backup for explicit recovery.
-            data["releases"] = [r for r in data["releases"]
-                                if r.get("id") != rollback_id]
-            for pending in data["pending"]:
-                if (pending.get("id") == rollback_id and
-                        pending.get("state") == "PENDING"):
-                    pending["state"] = "FAILED"
-                    pending["settled_at"] = time.strftime(
-                        "%Y-%m-%dT%H:%M:%S")
-            try:
-                _save(data)
-            except OSError as exc:
-                raise ReleaseError(
-                    "ledger-retraction-failed-record-unreliable") from exc
-            raise
-    _crash("after-rollback-record")
-    return entry
+                try:
+                    _save(data)
+                except OSError as exc:
+                    raise ReleaseError(
+                        "ledger-retraction-failed-record-unreliable") from exc
+                raise
+        _crash("after-rollback-record")
+        return entry
 
 
 def recover_rollback(project: str, session_id: str) -> list[dict]:
@@ -1031,95 +1103,123 @@ def recover_rollback(project: str, session_id: str) -> list[dict]:
     """
     actor = _trusted_actor(session_id)
     recovered = []
-    with _LOCK, _lock():
-        data = _load()
-        finalized = _rollback_done(data, project=project)
+    rels = [str(r.get("destination") or "") for r in _load()["pending"]
+            if r.get("kind") == "rollback" and r.get("project") == project
+            and r.get("state") in ("PENDING", "EXPIRED", "FAILED",
+                                   "CONFLICT")]
+    with destination_locks(project, rels):
+        with _LOCK, _lock():
+            data = _load()
+            finalized = _rollback_done(data, project=project)
 
-        def close(row, result, status, dest_state="", **extra):
-            entry = {"id": "rbr-" + secrets.token_hex(8),
-                     "kind": "rollback-recovery", "project": project,
-                     "rollback_id": row["id"],
-                     "target_id": row.get("target_id", ""),
-                     "result": result, "status": status,
-                     "destination_state": dest_state,
-                     "actor": actor, "actor_trusted": True,
-                     "session_id": session_id, "external_operation": False,
-                     "seq": len(data["releases"]) + 1}
-            entry.update(extra)
-            entry["history"] = [{"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                                 "action": "rollback-recovered-" +
-                                 dest_state.lower() if dest_state else
-                                 "rollback-recovery-closed", "actor": actor}]
-            data["releases"].append(entry)
-            recovered.append(entry)
-            return entry
+            def close(row, result, status, dest_state="", **extra):
+                entry = {"id": "rbr-" + secrets.token_hex(8),
+                         "kind": "rollback-recovery", "project": project,
+                         "rollback_id": row["id"],
+                         "target_id": row.get("target_id", ""),
+                         "result": result, "status": status,
+                         "destination_state": dest_state,
+                         "actor": actor, "actor_trusted": True,
+                         "session_id": session_id, "external_operation": False,
+                         "seq": len(data["releases"]) + 1}
+                entry.update(extra)
+                entry["history"] = [{"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                     "action": "rollback-recovered-" +
+                                     dest_state.lower() if dest_state else
+                                     "rollback-recovery-closed", "actor": actor}]
+                data["releases"].append(entry)
+                recovered.append(entry)
+                return entry
 
-        eligible = [r for r in data["pending"]
-                    if r.get("kind") == "rollback" and
-                    r.get("project") == project and
-                    r.get("state") in ("PENDING", "EXPIRED", "FAILED",
-                                       "CONFLICT")]
-        eligible.sort(key=lambda r: int(r.get("created_ns") or 0),
-                      reverse=True)
-        newest_id = eligible[0]["id"] if eligible else ""
-        for row in list(data["pending"]):
-            if row.get("kind") != "rollback" or row.get("project") != project:
-                continue
-            if row.get("state") not in ("PENDING", "EXPIRED", "FAILED",
-                                        "CONFLICT"):
-                continue
-            if (row["id"] != newest_id or finalized or
-                    _rollback_done(data, project, row["id"])):
-                close(row, "SUPERSEDED", opstatus.BLOCKED, "superseded")
-                row["state"] = "SUPERSEDED"
-                row["settled_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-                continue
-            dest = _contained_path(project,
-                                   str(row.get("destination") or ""))
-            backup_rel = str(row.get("backup_path") or "")
-            try:
-                backup = _data_path(backup_rel) if backup_rel else None
-            except ReleaseError:
-                backup = None
-            dest_sha = _sha(dest) if dest.is_file() else ""
-            backup_sha = str(row.get("backup_sha256") or "")
-            target_sha = str(row.get("target_sha256") or "")
-            backup_ok = bool(backup and backup.is_file() and
-                             _sha(backup) == backup_sha)
-            if dest_sha and target_sha and dest_sha == target_sha:
-                dest_state = "POST_RESTORE"
-            elif backup_ok and dest_sha == backup_sha:
-                dest_state = "ORIGINAL_BACKUP"
-            else:
-                dest_state = "CONFLICT"
-            evidence = {"observed_sha256": dest_sha,
-                        "expected_backup_sha256": backup_sha,
-                        "expected_target_sha256": target_sha,
-                        "prior_conflict": dict(row.get("conflict") or {})}
-            if row.get("state") == "CONFLICT":
-                # TERMINAL: never write, never upgrade to PASS even if the
-                # bytes later happen to match a known state.
-                close(row, "CONFLICT", opstatus.BLOCKED, dest_state,
-                      **evidence)
-                row["state"] = "CONFLICT_CLOSED"
-                row["settled_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-                continue
-            result, status = "CONFLICT", opstatus.BLOCKED
-            if dest_state == "POST_RESTORE":
-                if backup_ok:
-                    _atomic_write(dest, backup.read_bytes())
-                    ok = _sha(dest) == backup_sha
-                    result = "PASS" if ok else "RESTORE_FAILED"
-                    status = opstatus.PASS if ok else opstatus.BLOCKED
+            eligible = [r for r in data["pending"]
+                        if r.get("kind") == "rollback" and
+                        r.get("project") == project and
+                        r.get("state") in ("PENDING", "EXPIRED", "FAILED",
+                                           "CONFLICT")]
+            eligible.sort(key=lambda r: int(r.get("created_ns") or 0),
+                          reverse=True)
+            newest_id = eligible[0]["id"] if eligible else ""
+            for row in list(data["pending"]):
+                if row.get("kind") != "rollback" or row.get("project") != project:
+                    continue
+                if row.get("state") not in ("PENDING", "EXPIRED", "FAILED",
+                                            "CONFLICT"):
+                    continue
+                if (row["id"] != newest_id or finalized or
+                        _rollback_done(data, project, row["id"])):
+                    close(row, "SUPERSEDED", opstatus.BLOCKED, "superseded")
+                    row["state"] = "SUPERSEDED"
+                    row["settled_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+                    continue
+                dest = _contained_path(project,
+                                       str(row.get("destination") or ""))
+                backup_rel = str(row.get("backup_path") or "")
+                try:
+                    backup = _data_path(backup_rel) if backup_rel else None
+                except ReleaseError:
+                    backup = None
+                dest_sha = _sha(dest) if dest.is_file() else ""
+                backup_sha = str(row.get("backup_sha256") or "")
+                target_sha = str(row.get("target_sha256") or "")
+                backup_ok = bool(backup and backup.is_file() and
+                                 _sha(backup) == backup_sha)
+                if dest_sha and target_sha and dest_sha == target_sha:
+                    dest_state = "POST_RESTORE"
+                elif backup_ok and dest_sha == backup_sha:
+                    dest_state = "ORIGINAL_BACKUP"
                 else:
-                    result, status = "NO_BACKUP", opstatus.BLOCKED
-            elif dest_state == "ORIGINAL_BACKUP":
-                result, status = "PASS", opstatus.PASS
-            close(row, result, status, dest_state, **evidence)
-            if result == "PASS":
-                finalized = True
-            row["state"] = "RECOVERED" if result == "PASS" else "CONFLICT"
-            row["settled_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-        if recovered:
-            _save(data)
-    return recovered
+                    dest_state = "CONFLICT"
+                evidence = {"observed_sha256": dest_sha,
+                            "expected_backup_sha256": backup_sha,
+                            "expected_target_sha256": target_sha,
+                            "prior_conflict": dict(row.get("conflict") or {})}
+                if row.get("state") == "CONFLICT":
+                    # TERMINAL: never write, never upgrade to PASS even if the
+                    # bytes later happen to match a known state.
+                    close(row, "CONFLICT", opstatus.BLOCKED, dest_state,
+                          **evidence)
+                    row["state"] = "CONFLICT_CLOSED"
+                    row["settled_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+                    continue
+                result, status = "CONFLICT", opstatus.BLOCKED
+                if dest_state == "POST_RESTORE":
+                    if backup_ok:
+                        # Revalidate under the SAME destination lock immediately
+                        # before any write. An independently modified/unknown
+                        # destination is never overwritten with a stale backup.
+                        # The hook/crash boundaries sit BEFORE this final read so
+                        # a mutation at either seam is always observed.
+                        _hook("recovery-classified")
+                        _crash("during-recovery")
+                        final_sha = _sha(dest) if dest.is_file() else ""
+                        if final_sha == target_sha:
+                            final_state = "POST_RESTORE"
+                        elif final_sha == backup_sha:
+                            final_state = "ORIGINAL_BACKUP"
+                        else:
+                            final_state = "CONFLICT"
+                        if final_state != "POST_RESTORE":
+                            close(row, "CONFLICT", opstatus.BLOCKED,
+                                  final_state, observed_sha256=final_sha,
+                                  expected_backup_sha256=backup_sha,
+                                  expected_target_sha256=target_sha)
+                            row["state"] = "CONFLICT"
+                            row["settled_at"] = time.strftime(
+                                "%Y-%m-%dT%H:%M:%S")
+                            continue
+                        _atomic_write(dest, backup.read_bytes())
+                        ok = _sha(dest) == backup_sha
+                        result = "PASS" if ok else "RESTORE_FAILED"
+                        status = opstatus.PASS if ok else opstatus.BLOCKED
+                    else:
+                        result, status = "NO_BACKUP", opstatus.BLOCKED
+                elif dest_state == "ORIGINAL_BACKUP":
+                    result, status = "PASS", opstatus.PASS
+                close(row, result, status, dest_state, **evidence)
+                if result == "PASS":
+                    finalized = True
+                row["state"] = "RECOVERED" if result == "PASS" else "CONFLICT"
+                row["settled_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            if recovered:
+                _save(data)
+        return recovered
