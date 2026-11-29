@@ -249,3 +249,5 @@ Phase 07 is submitted for final independent review; the implementing agent does 
 - 13 Phase 08 adversarial tests; full core suite 758/758 PASS; JS suites PASS; py_compile and git diff --check clean. Live provider/CI/browser NOT TESTED.
 ## Phase 08 final sed closure (append-only)
 - All sed/find/git file-write vectors through the headless shell allowlist are rejected; read-only capabilities preserved. Phase 08 tests 17/17, full core 762/762 PASS.
+## Phase 08 mixed-address closure (append-only)
+- Strict fail-closed sed script parser added; all mixed numeric/regex address write forms rejected; read-only forms preserved. Phase 08 tests 22/22, full core 767/767 PASS.

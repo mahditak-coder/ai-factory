@@ -70,47 +70,110 @@ def assert_clean(env: dict) -> list[str]:
     return sorted(k for k in (env or {}) if is_secret_name(k))
 
 
+def _sed_skip_address(script: str, pos: int) -> int | None:
+    """Consume one optional sed address (N, $, /regex/) at *pos*."""
+    n = len(script)
+    def one(p: int) -> int | None:
+        if p >= n:
+            return None
+        if script[p] == "/":
+            p += 1
+            while p < n:
+                if script[p] == "\\":
+                    p += 2
+                    continue
+                if script[p] == "/":
+                    return p + 1
+                p += 1
+            return None
+        if script[p] == "$":
+            return p + 1
+        if script[p].isdigit():
+            while p < n and script[p].isdigit():
+                p += 1
+            return p
+        return None
+    first = one(pos)
+    if first is None:
+        return pos                      # no address
+    if first < n and script[first] == ",":
+        second = one(first + 1)
+        if second is None:
+            return None
+        return second
+    return first
+
+
+def _sed_read_delimited(script: str, pos: int, delim: str) -> int | None:
+    """Read one s/y section up to an UNESCAPED delimiter."""
+    n = len(script)
+    while pos < n:
+        if script[pos] == "\\":
+            pos += 2
+            continue
+        if script[pos] == delim:
+            return pos + 1
+        pos += 1
+    return None
+
+
 def _sed_script_safe(script: str) -> bool:
-    """Allow only read-only sed scripts; reject any file-writing command."""
-    import re as _re
+    """Strictly parse a sed script; accept ONLY provably read-only commands.
+
+    Anything unparseable is rejected (fail closed). Address grammar (numeric,
+    $, /regex/, ranges and mixed forms) is parsed explicitly so a trailing
+    w/W command can never hide behind an address.
+    """
     text = str(script or "")
-    for part in _re.split(r"[;\n]", text):
-        part = part.strip()
-        if not part:
-            continue
-        # Strip numeric/$ addresses (e.g. 1,5 or $).
-        rest = _re.sub(r"^[0-9$]+(?:,[0-9$]+)?", "", part)
-        # Strip /regex/ addresses (and a following ,N address).
-        while True:
-            m = _re.match(r"^/(?:\\.|[^/])*/", rest)
-            if not m:
-                break
-            rest = rest[m.end():]
-            m2 = _re.match(r"^,[0-9$]+", rest)
-            if m2:
-                rest = rest[m2.end():]
-        rest = rest.strip()
-        # Substitution: s<delim>...<delim>...<delim><flags> — w flag writes.
-        if rest.startswith("s") and len(rest) > 1 and \
-                rest[1] not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\\":
-            delim = rest[1]
-            found = 0
-            for i in range(1, len(rest)):
-                if rest[i] == delim and rest[i - 1] != "\\":
-                    found += 1
-                    if found == 3:
-                        if "w" in rest[i + 1:].lower():
-                            return False
-                        break
-            continue
-        # Bare command letter: w/W write the pattern space to a file.
-        cm = _re.match(r"^([A-Za-z])", rest)
-        if cm and cm.group(1).lower() == "w":
+    if not text or "\n" in text or "\r" in text:
+        return False
+    pos, commands = 0, 0
+    n = len(text)
+    while pos < n:
+        while pos < n and text[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        pos = _sed_skip_address(text, pos)
+        if pos is None or pos >= n:
             return False
-        # Standalone w/W anywhere in a script is a write command.
-        if _re.search(r"(?:^|[;\s])[wW](?:\s|$)", part):
-            return False
-    return True
+        cmd = text[pos]
+        pos += 1
+        if cmd == "s" or cmd == "y":
+            if pos >= n:
+                return False
+            delim = text[pos]
+            if delim.isalnum() or delim in "\\ \t":
+                return False
+            pos += 1
+            pos = _sed_read_delimited(text, pos, delim)   # pattern
+            if pos is None:
+                return False
+            if cmd == "s":
+                pos = _sed_read_delimited(text, pos, delim)  # replacement
+                if pos is None:
+                    return False
+                start = pos
+                while pos < n and (text[pos].isalnum() or text[pos] == delim):
+                    pos += 1
+                flags = text[start:pos].lower().replace(delim, "")
+                if any(f not in "gpIimM0123456789" for f in flags):
+                    return False
+                if "w" in flags or "e" in flags or "r" in flags:
+                    return False
+        elif cmd in "pdnhHxGg=lzFQbTqz":
+            # Commands with no file argument; only separators may follow.
+            pass
+        else:
+            return False               # w, W, e, r, a, i, c, unknown
+        commands += 1
+        while pos < n and text[pos].isspace():
+            pos += 1
+        if pos < n:
+            if text[pos] != ";":
+                return False
+            pos += 1
+    return commands > 0
 
 
 def _safe_shell(command: str, root: Path) -> bool:
@@ -213,13 +276,18 @@ def _safe_shell(command: str, root: Path) -> bool:
                 return False
             if tok.startswith("-"):
                 continue
+            script_token = None
             if verb == "sed":
                 # The first non-flag operand is the sed SCRIPT. It must be
                 # provably read-only; remaining operands are file paths.
-                script = next((t for t in seg[1:] if not t.startswith("-")),
-                              None)
-                if script is not None and not _sed_script_safe(script):
+                script_token = next(
+                    (t for t in seg[1:] if not t.startswith("-")), None)
+                if script_token is not None and not _sed_script_safe(script_token):
                     return False
+            # A validated sed script may contain /regex/ addresses; only real
+            # file operands are subject to project containment.
+            if tok == script_token:
+                continue
             # Path-like token: must stay inside the project.
             if "/" in tok or tok.startswith("."):
                 p = Path(tok)

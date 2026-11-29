@@ -38,3 +38,15 @@ NOT TESTED: CI, real browser E2E, live provider/model, Android/Termux native sec
 - Fix: `_sed_script_safe()` rejects every sed write command after stripping addresses; dangerous flags extended with `--expression`, `--file`, `-fprint*`, `-fls`, `--output` for find/git/sed.
 - Proof: every listed write form returns `reject` via `headless_permission`; a sandbox run proves each command really creates the file; the protected project file is unchanged; read-only sed/find/grep/cat commands still return `once`.
 - Tests: Phase 08 17/17; full core 762/762 PASS (85.287s); JS suites PASS; py_compile and diff-check clean.
+
+## Mixed sed address bypass closure
+- Defect: numeric/regex mixed addresses (`0,/re/`, `1,/re/`) were not stripped,
+  allowing a trailing `w` command to bypass the previous heuristic parser.
+- Fix: `_sed_script_safe()` is now a strict, fail-closed parser with explicit
+  address grammar (N, $, /regex/, mixed ranges) and an allowlist of read-only
+  commands plus validated `s`/`y` flags. Any unparseable script is rejected.
+  Validated sed scripts are exempted from the generic path check so
+  `/regex/` addresses remain usable. find/git output flags remain blocked.
+- Tests: 5 new adversarial tests (22 Phase 08 total), including sandbox proof
+  that each vulnerable command really writes a file; full core 767/767 PASS
+  (83.218s); JS suites PASS; py_compile and diff-check clean.

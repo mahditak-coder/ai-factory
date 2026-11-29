@@ -319,6 +319,88 @@ class QualitySecurityTest(unittest.TestCase):
                 with self.subTest(command=command):
                     self.assertEqual(boundary.headless_permission(
                         "shell", command, self.project), "once", command)
+    # -------------------------------------- mixed sed address write bypass
+    def test_18_mixed_address_write_forms_rejected(self):
+        required = [
+            "sed '0,/keep/w out.txt' keep.txt",
+            "sed '1,/keep/w out.txt' keep.txt",
+            "sed '/start/,/end/w out.txt' keep.txt",
+            "sed '1,$w out.txt' keep.txt",
+        ]
+        extra = [
+            "sed '0,/keep/W out.txt' keep.txt",
+            "sed '1,/keep/w out.txt;1,2p' keep.txt",
+            "sed '0,/keep/{w out.txt}' keep.txt",
+            "sed '0,/keep/s/keep/new/w out.txt' keep.txt",
+        ]
+        with mock.patch.object(paths, "project_dir",
+                               return_value=self.file.parent):
+            for command in required + extra:
+                with self.subTest(command=command):
+                    self.assertEqual(boundary.headless_permission(
+                        "shell", command, self.project), "reject", command)
+
+    def test_19_mixed_address_sandbox_proves_real_write(self):
+        import shlex
+        import subprocess
+        required = [
+            "sed '0,/keep/w out.txt' keep.txt",
+            "sed '1,/keep/w out.txt' keep.txt",
+            "sed '/start/,/end/w out.txt' keep.txt",
+            "sed '1,$w out.txt' keep.txt",
+        ]
+        for command in required:
+            with self.subTest(proof=command):
+                sandbox = Path(tempfile.mkdtemp())
+                (sandbox / "keep.txt").write_text("keep\nstart\nend\n",
+                                                  encoding="utf-8")
+                subprocess.run(shlex.split(command), cwd=str(sandbox),
+                               shell=False, capture_output=True, text=True)
+                self.assertTrue((sandbox / "out.txt").exists(), command)
+
+    def test_20_mixed_address_forms_do_not_touch_protected_project(self):
+        commands = [
+            "sed '0,/keep/w out.txt' keep.txt",
+            "sed '1,/keep/w out.txt' keep.txt",
+            "sed '/start/,/end/w out.txt' keep.txt",
+            "sed '1,$w out.txt' keep.txt",
+        ]
+        out = self.file.parent / "out.txt"
+        before = self.file.read_text()
+        with mock.patch.object(boundary, "headless_permission",
+                               wraps=boundary.headless_permission) as gate:
+            for command in commands:
+                with mock.patch.object(paths, "project_dir",
+                                       return_value=self.file.parent):
+                    self.assertEqual(boundary.headless_permission(
+                        "shell", command, self.project), "reject", command)
+        self.assertEqual(gate.call_count, len(commands))
+        self.assertFalse(out.exists())
+        self.assertEqual(self.file.read_text(), before)
+
+    def test_21_mixed_address_readonly_sed_still_allowed(self):
+        good = ["sed -n '0,/keep/p' keep.txt",
+                "sed -n '1,/keep/p' keep.txt",
+                "sed -n '/start/,/end/p' keep.txt",
+                "sed -n '1,2p' keep.txt",
+                "sed 's/keep/new/p' keep.txt"]
+        with mock.patch.object(paths, "project_dir",
+                               return_value=self.file.parent):
+            for command in good:
+                with self.subTest(command=command):
+                    self.assertEqual(boundary.headless_permission(
+                        "shell", command, self.project), "once", command)
+
+    def test_22_find_and_git_write_vectors_still_rejected(self):
+        bad = ["find . -fprint out.txt", "find . -fprintf out.txt x",
+               "find . -fls out.txt", "git diff --output=out.txt",
+               "git status --output out.txt"]
+        with mock.patch.object(paths, "project_dir",
+                               return_value=self.file.parent):
+            for command in bad:
+                with self.subTest(command=command):
+                    self.assertEqual(boundary.headless_permission(
+                        "shell", command, self.project), "reject", command)
 
 
 if __name__ == "__main__":
