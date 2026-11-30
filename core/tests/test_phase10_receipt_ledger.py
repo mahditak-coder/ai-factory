@@ -200,6 +200,76 @@ class ReceiptLedgerTest(unittest.TestCase):
         for snap in (rm._STORE.parent / "release_artifacts").glob(m["release_id"] + "*"):
             self.fail("snapshot survived failed commit: " + str(snap))
 
+    def test_10_identity_hostile_cases(self):
+        install_quality_fixture(PROJECT, ART)
+        q = config.PROJECTS_DIR / PROJECT / "quality"
+        report_path = q / "quality-report.json"
+        evidence_path = q / "release-evidence.json"
+        base_report = report_path.read_bytes()
+        base_evidence = evidence_path.read_bytes()
+        report = json.loads(base_report)
+        evidence = json.loads(base_evidence)
+        call = report["coverage"]["tool_calls"]["tests"]
+        old_identity = report["receipt_identities"][call]
+
+        # 1. mismatched request_id on the real receipt
+        with te._receipt_lock():
+            store = te._load_receipts()
+            store[call]["request_identity"] = "different-identity"
+            te._save_receipts(store)
+        with self.assertRaises(ValueError) as ctx:
+            qg.canonical_release_evidence(PROJECT, ART)
+        self.assertIn("identity-mismatch", str(ctx.exception))
+        with te._receipt_lock():
+            store = te._load_receipts()
+            store[call]["request_identity"] = old_identity
+            te._save_receipts(store)
+
+        # 2. missing request identity in the canonical report
+        altered = dict(report)
+        altered["receipt_identities"] = {k: v for k, v in
+                                         report["receipt_identities"].items()
+                                         if k != call}
+        report_path.write_text(json.dumps(altered), encoding="utf-8")
+        with self.assertRaises(ValueError) as ctx:
+            qg.canonical_release_evidence(PROJECT, ART)
+        self.assertIn("identities-mismatch", str(ctx.exception))
+
+        # 3. altered expected identity after receipt creation
+        altered = dict(report)
+        altered["receipt_identities"] = dict(report["receipt_identities"])
+        altered["receipt_identities"][call] = "forged-expected"
+        report_path.write_text(json.dumps(altered), encoding="utf-8")
+        with self.assertRaises(ValueError) as ctx:
+            qg.canonical_release_evidence(PROJECT, ART)
+        self.assertIn("identities-mismatch", str(ctx.exception))
+
+        # 4. report/evidence identity disagreement
+        altered_ev = dict(evidence)
+        altered_ev["receipt_identities"] = {}
+        evidence_path.write_text(json.dumps(altered_ev), encoding="utf-8")
+        report_path.write_bytes(base_report)
+        with self.assertRaises(ValueError) as ctx:
+            qg.canonical_release_evidence(PROJECT, ART)
+        self.assertIn("identities-mismatch", str(ctx.exception))
+        evidence_path.write_bytes(base_evidence)
+        report_path.write_bytes(base_report)
+        qg.canonical_release_evidence(PROJECT, ART)  # genuine fixture passes
+
+    def test_11_previous_evaluation_receipt_rejected(self):
+        install_quality_fixture(PROJECT, ART)
+        q = config.PROJECTS_DIR / PROJECT / "quality"
+        report_path = q / "quality-report.json"
+        report = json.loads(report_path.read_bytes())
+        call = report["coverage"]["tool_calls"]["tests"]
+        with te._receipt_lock():
+            store = te._load_receipts()
+            store[call]["task_id"] = "eval-previous-run"
+            te._save_receipts(store)
+        with self.assertRaises(ValueError) as ctx:
+            qg.canonical_release_evidence(PROJECT, ART)
+        self.assertIn("run-mismatch", str(ctx.exception))
+
     def test_09_positive_commit_without_race(self):
         from core.tests.test_phase09_release_governance import (
             _barrier_dir, _signal_barrier)

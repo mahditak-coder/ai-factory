@@ -7,6 +7,7 @@ unless the real adapter returned successfully.
 from __future__ import annotations
 
 import hashlib
+import json
 import secrets
 import threading
 import time
@@ -97,6 +98,19 @@ def _signature(req: ToolRequest) -> str:
     return hashlib.sha256((req.tool_id + "|" + req.project + "|" +
         str(sorted(req.inputs.items(), key=lambda kv: str(kv[0]))))
         .encode("utf-8")).hexdigest()[:16]
+
+
+def evaluation_request_identity(req: ToolRequest, call_id: str) -> str:
+    """Stable per-call identity for ONE evaluation (Phase 10 contract).
+
+    Unlike the legacy idempotency signature this binds the evaluation task and
+    the exact call id, so a receipt from another run cannot satisfy it.
+    """
+    blob = "|".join([req.project, req.tool_id, str(req.task_id or ""),
+                     str(call_id or ""),
+                     json.dumps(req.inputs, ensure_ascii=False,
+                                sort_keys=True, default=str)])
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
 def execute(req: ToolRequest) -> ToolResult:
@@ -303,7 +317,9 @@ def _record(req: ToolRequest, call_id: str, result: ToolResult,
     finished = time.time()
     sig = _signature(req)
     event = {"call_id": call_id,
-             "request_id": sig, "tool": req.tool_id,
+             "request_id": sig,
+             "request_identity": evaluation_request_identity(req, call_id),
+             "tool": req.tool_id,
              "project": req.project, "task_id": req.task_id,
              "session_id": req.session_id,
              "decision": result.decision, "status": result.status,

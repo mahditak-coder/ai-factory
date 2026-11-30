@@ -80,20 +80,26 @@ def install_quality_fixture(project: str, artifact_rel: str,
     tool_map = {"inspect": "project.inspect", "tests": "tests.run",
                 "security": "security.scan", "screenshot": "shell.safe_run"}
     receipts = {}
+    receipt_identities = {}
     with tool_events._receipt_lock():
         store = tool_events._load_receipts()
         for key, tool in tool_map.items():
             cid = "fix-" + stamp + "-" + key
             receipts[key] = cid
+            identity = "fixture-identity-" + stamp + "-" + key
+            receipt_identities[cid] = identity
             store[cid] = {"call_id": cid, "tool": tool, "project": project,
                           "status": "PASS" if key != "screenshot" else "BLOCKED",
                           "at": at, "lifecycle": "TERMINAL",
                           "task_id": "eval-" + stamp,
-                          "request_id": "eval-" + stamp}
+                          "request_id": "eval-" + stamp,
+                          "request_identity": identity}
         tool_events._save_receipts(store)
     report = {
         "schema": "afnext-p5-quality-1.0", "project": project,
-        "engine": "", "evaluation_id": "eval-" + stamp, "at": at, "dimensions": {}, "findings": [],
+        "engine": "", "evaluation_id": "eval-" + stamp, "at": at,
+        "receipt_identities": receipt_identities,
+        "dimensions": {}, "findings": [],
         "quality_score": 90.0, "decision": decision, "reasons": ["test fixture"],
         "coverage": {"tool_calls": dict(receipts, reads=[])},
         "build": {"status": "SKIP", "ok": False, "error": "fixture",
@@ -108,6 +114,7 @@ def install_quality_fixture(project: str, artifact_rel: str,
                 "sha256": hashlib.sha256(
                     (base / "meta.json").read_bytes()).hexdigest()}},
         "artifacts": {},
+        "receipt_identities": receipt_identities,
         "verified_artifacts": {
             artifact_rel: {"size": art.stat().st_size,
                            "sha256": hashlib.sha256(art.read_bytes()).hexdigest()}}}

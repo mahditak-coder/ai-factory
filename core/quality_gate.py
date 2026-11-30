@@ -41,13 +41,16 @@ def _call(project, tool_id, inputs, scopes, task_id="quality-gate"):
                 "error": "service-operation-denied:%s:%s" % (tool_id, scope),
                 "call_id": "", "duration_ms": 0}
     cid = "p5-" + secrets.token_hex(8)
-    r = tool_executor.execute(tool_executor.ToolRequest(
+    req = tool_executor.ToolRequest(
         tool_id=tool_id, project=project, inputs=inputs, scopes=scopes,
         task_id=task_id, call_id=cid,
         capability_token=tool_identity.issue_service_capability(
-            "quality-gate", project, tool_id, (scopes or ["project:read"])[0])))
+            "quality-gate", project, tool_id, (scopes or ["project:read"])[0]))
+    r = tool_executor.execute(req)
     return {"status": r.status, "ok": r.ok, "output": r.output or {},
-            "error": r.error, "call_id": r.call_id, "duration_ms": r.duration_ms}
+            "error": r.error, "call_id": r.call_id, "duration_ms": r.duration_ms,
+            "request_identity": tool_executor.evaluation_request_identity(
+                req, r.call_id)}
 
 
 def _write(project, rel, obj):
@@ -128,7 +131,9 @@ def evaluate(project: str, engine: str, do_build: bool = True) -> dict:
     for rel in rels:
         r = _call(project, "project.read_file", {"path": rel}, ["project:read"],
                   eval_id)
-        read_calls.append({"path": rel, "call_id": r["call_id"], "status": r["status"]})
+        read_calls.append({"path": rel, "call_id": r["call_id"],
+                           "status": r["status"],
+                           "request_identity": r.get("request_identity", "")})
         if r["status"] == PASS and (r["output"] or {}).get("text"):
             files[rel] = r["output"]["text"]
 
@@ -244,6 +249,12 @@ def evaluate(project: str, engine: str, do_build: bool = True) -> dict:
         "quality_score": quality_score(dims),
         "score_note": "Score is informational; severity-first decision overrides it.",
         "decision": decision, "reasons": reasons,
+        "receipt_identities": {
+            inv["call_id"]: inv["request_identity"],
+            tests["call_id"]: tests["request_identity"],
+            sec["call_id"]: sec["request_identity"],
+            shot["call_id"]: shot["request_identity"],
+            **{r["call_id"]: r["request_identity"] for r in read_calls}},
         "coverage": {"screenshot": vcover,
                      "tool_calls": {"inspect": inv["call_id"],
                                     "tests": tests["call_id"],
@@ -260,6 +271,7 @@ def evaluate(project: str, engine: str, do_build: bool = True) -> dict:
         "at": report["at"], "decision": decision,
         "reasons": reasons, "quality_score": report["quality_score"],
         "source_digests": digests, "artifacts": build["artifacts"],
+        "receipt_identities": report["receipt_identities"],
         "build_evidence": build["evidence"],
         "tests_executed": {"status": tests["status"], "call_id": tests["call_id"],
                            "ran": (tests["output"] or {}).get("ran"),
@@ -356,14 +368,24 @@ def canonical_release_evidence(project: str, artifact_path: str = "") -> dict:
         raise ValueError("canonical-quality-receipt-store-unavailable") from exc
     seen = set()
 
+    identities = report.get("receipt_identities") or {}
+    if not isinstance(identities, dict) or \
+            identities != (evidence.get("receipt_identities") or {}):
+        raise ValueError("canonical-quality-receipt-identities-mismatch")
+
     def check_receipt(call_id, tool):
         key = str(call_id or "")
         if not key or key in seen:
             raise ValueError("canonical-quality-receipt-duplicate")
         seen.add(key)
+        expected = identities.get(key)
+        if not expected:
+            raise ValueError("canonical-quality-receipt-identity-missing")
         row = store.get(key)
         if not isinstance(row, dict) or row.get("call_id") != key:
             raise ValueError("canonical-quality-receipt-forged")
+        if str(row.get("request_identity") or "") != expected:
+            raise ValueError("canonical-quality-receipt-identity-mismatch")
         if row.get("project") != project or row.get("tool") != tool:
             raise ValueError("canonical-quality-receipt-binding")
         if str(row.get("status") or "") not in ("PASS", "FAIL", "BLOCKED"):
