@@ -300,5 +300,58 @@ class ReceiptLedgerTest(unittest.TestCase):
                 rm.build_release_manifest(PROJECT, ART, "local")
 
 
+    def test_12_mixed_evaluation_receipts_rejected(self):
+        """Required set mixes genuine receipts from two real evaluations."""
+        # Genuine evaluation A (the subject project).
+        qg.evaluate(PROJECT, "", do_build=False)
+        qg.record_artifact_digest(PROJECT, ART)
+        q = config.PROJECTS_DIR / PROJECT / "quality"
+        report_path, evidence_path = (q / "quality-report.json",
+                                      q / "release-evidence.json")
+        self.addCleanup(lambda: report_path.exists() and None)
+        original_report = report_path.read_bytes()
+        original_evidence = evidence_path.read_bytes()
+        self.addCleanup(lambda: report_path.write_bytes(original_report))
+        self.addCleanup(lambda: evidence_path.write_bytes(original_evidence))
+
+        # Genuine evaluation B: SAME project/tool, different evaluation_id.
+        qg.evaluate(PROJECT, "", do_build=False)
+        other_report = json.loads(report_path.read_text())
+        other_calls = other_report["coverage"]["tool_calls"]
+        other_ids = other_report["receipt_identities"]
+
+        report = json.loads(original_report)
+        evidence = json.loads(original_evidence)
+        # Replace ONE required receipt with one from evaluation B.
+        victim = "tests"
+        foreign_call = other_calls[victim]
+        report["coverage"]["tool_calls"][victim] = foreign_call
+        evidence["coverage"] = evidence.get("coverage") or {}
+        identities = dict(report["receipt_identities"])
+        identities[foreign_call] = other_ids[foreign_call]
+        report["receipt_identities"] = identities
+        evidence["receipt_identities"] = identities
+        report_path.write_text(json.dumps(report), encoding="utf-8")
+        evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
+
+        with self.assertRaises(ValueError) as ctx:
+            qg.canonical_release_evidence(PROJECT, ART)
+        self.assertIn("run-mismatch", str(ctx.exception))
+
+    def test_13_altered_report_evaluation_id_rejected(self):
+        qg.evaluate(PROJECT, "", do_build=False)
+        qg.record_artifact_digest(PROJECT, ART)
+        q = config.PROJECTS_DIR / PROJECT / "quality"
+        report_path = q / "quality-report.json"
+        original = report_path.read_bytes()
+        self.addCleanup(lambda: report_path.write_bytes(original))
+        report = json.loads(original)
+        report["evaluation_id"] = "eval-forged-" + "0" * 16
+        report_path.write_text(json.dumps(report), encoding="utf-8")
+        with self.assertRaises(ValueError) as ctx:
+            qg.canonical_release_evidence(PROJECT, ART)
+        self.assertIn("evaluation-id-missing", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
