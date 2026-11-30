@@ -87,18 +87,20 @@ def install_quality_fixture(project: str, artifact_rel: str,
             receipts[key] = cid
             store[cid] = {"call_id": cid, "tool": tool, "project": project,
                           "status": "PASS" if key != "screenshot" else "BLOCKED",
-                          "at": at, "lifecycle": "TERMINAL"}
+                          "at": at, "lifecycle": "TERMINAL",
+                          "task_id": "eval-" + stamp,
+                          "request_id": "eval-" + stamp}
         tool_events._save_receipts(store)
     report = {
         "schema": "afnext-p5-quality-1.0", "project": project,
-        "engine": "", "at": at, "dimensions": {}, "findings": [],
+        "engine": "", "evaluation_id": "eval-" + stamp, "at": at, "dimensions": {}, "findings": [],
         "quality_score": 90.0, "decision": decision, "reasons": ["test fixture"],
         "coverage": {"tool_calls": dict(receipts, reads=[])},
         "build": {"status": "SKIP", "ok": False, "error": "fixture",
                   "evidence": {}, "artifacts": {}}}
     evidence = {
         "schema": "afnext-p5-release-evidence-1.0", "project": project,
-        "engine": "", "at": at, "decision": decision,
+        "engine": "", "evaluation_id": "eval-" + stamp, "at": at, "decision": decision,
         "reasons": ["test fixture"], "quality_score": 90.0,
         "source_digests": {
             "meta.json": {

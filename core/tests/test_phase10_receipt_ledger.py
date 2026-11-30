@@ -24,20 +24,24 @@ PROJECT = "p10-receipt"
 ART = "spec/product.md"
 
 
-def _record_worker(root, session, queue, stage, project=PROJECT):
-    from unittest import mock
+def _record_worker(root, queue, stage, barrier_dir, projects_root,
+                   gov_store, confirm_store, bound_session):
     import core.config as c
     import core.release_manifest as manifest
+    from core.tests.test_phase09_release_governance import _wait_barrier
     c.PROJECT_ROOT = Path(root)
-    c.PROJECTS_DIR = Path(root) / "projects"
+    c.PROJECTS_DIR = Path(projects_root)
     manifest._STORE = Path(root) / "data" / "release_ledger.json"
-    gov._STORE = Path(root) / "data" / "release_gov.json"
-    cf._STORE = Path(root) / "data" / "confirm.json"
+    gov._STORE = Path(gov_store)
+    cf._STORE = Path(confirm_store)
     os.environ[rm.PUBLIC_KEY_ENV] = str(Path(root) / "pub.pem")
-    token = "session-" + str(os.getpid())
+    token = bound_session
     panelauth._sessions[token] = {"exp": 9e18, "csrf": "c", "created": 0}
     m = json.loads((Path(root) / "manifest.json").read_text())
-    manifest._HOOKS[stage] = lambda: None
+    def hook():
+        queue.put("seam:" + stage)
+        _wait_barrier(Path(barrier_dir))
+    manifest._HOOKS[stage] = hook
     try:
         manifest.record_release(m, decision="RELEASE", session_id=token)
         queue.put("ok")
@@ -51,6 +55,9 @@ class ReceiptLedgerTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.session = trusted_session()
+        rm._STORE = self.root / "data" / "release_ledger.json"
+        gov._STORE = self.root / "data" / "release_governance.json"
+        cf._STORE = self.root / "data" / "confirm.json"
         os.environ[rm.PUBLIC_KEY_ENV] = str(self.pub) if hasattr(self, "pub") else ""
         (config.PROJECTS_DIR / PROJECT / "spec").mkdir(parents=True,
                                                        exist_ok=True)
@@ -161,32 +168,60 @@ class ReceiptLedgerTest(unittest.TestCase):
         self.assertIn("canonical", str(ctx.exception))
 
     def test_07_report_change_at_ledger_seam_rejected(self):
+        from core.tests.test_phase09_release_governance import (
+            _barrier_dir, _signal_barrier)
         m = self._signed()
         (Path(self.root) / "manifest.json").write_text(json.dumps(m),
                                                        encoding="utf-8")
         q = config.PROJECTS_DIR / PROJECT / "quality"
         report_path = q / "quality-report.json"
         original = report_path.read_bytes()
-
-        def mutate():
-            report = json.loads(original)
-            report["decision"] = "BLOCK RELEASE"
-            report_path.write_text(json.dumps(report), encoding="utf-8")
-
-        # Real child process owns the seam; the parent mutates the real file.
-        holder = multiprocessing.Process(target=_record_worker, args=(
-            str(self.root), self.session, multiprocessing.Queue(),
-            "release-rechecked"))
-        holder.start()
-        # Wait deterministically for the ledger lock file to appear.
-        lock = self.root / "data" / "release_ledger.json.lock"
-        deadline = 100
-        while not lock.exists() and deadline:
-            deadline -= 1
-        mutate()
-        holder.join(timeout=30)
-        self.assertFalse(holder.is_alive())
+        barrier = _barrier_dir(self.root, "final-quality-seam")
+        queue = multiprocessing.Queue()
+        child = multiprocessing.Process(target=_record_worker,
+            args=(str(self.root), queue, "release-final-quality", str(barrier),
+                  str(config.PROJECTS_DIR), str(gov._STORE),
+                  str(cf._STORE), self.session))
+        child.start()
+        self.assertIn("seam:release-final-quality", queue.get(timeout=60))
+        report = json.loads(original)
+        report["decision"] = "BLOCK RELEASE"
+        report_path.write_text(json.dumps(report), encoding="utf-8")
+        _signal_barrier(barrier, lambda: None)
+        result = queue.get(timeout=60)
+        child.join(timeout=30)
+        self.assertFalse(child.is_alive())
+        self.assertIn("ERR:ReleaseError", result, result)
+        self.assertIn("canonical", result, result)
         self.assertEqual(rm.list_release_records(PROJECT), [])
+        ledger = rm._load()
+        self.assertTrue(all(p["state"] != "COMPLETED" for p in
+                            ledger["pending"]))
+        for snap in (rm._STORE.parent / "release_artifacts").glob(m["release_id"] + "*"):
+            self.fail("snapshot survived failed commit: " + str(snap))
+
+    def test_09_positive_commit_without_race(self):
+        from core.tests.test_phase09_release_governance import (
+            _barrier_dir, _signal_barrier)
+        m = self._signed()
+        (Path(self.root) / "manifest.json").write_text(json.dumps(m),
+                                                       encoding="utf-8")
+        barrier = _barrier_dir(self.root, "final-quality-positive")
+        queue = multiprocessing.Queue()
+        child = multiprocessing.Process(target=_record_worker,
+            args=(str(self.root), queue, "release-final-quality", str(barrier),
+                  str(config.PROJECTS_DIR), str(gov._STORE),
+                  str(cf._STORE), self.session))
+        child.start()
+        self.assertIn("seam:release-final-quality", queue.get(timeout=60))
+        _signal_barrier(barrier, lambda: None)
+        result = queue.get(timeout=60)
+        child.join(timeout=30)
+        self.assertFalse(child.is_alive())
+        self.assertEqual(result, "ok", result)
+        rows = rm.list_release_records(PROJECT)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["artifact_sha256"], m["artifact_sha256"])
 
     def test_08_hold_block_never_recorded(self):
         for decision in ("HOLD", "BLOCK RELEASE"):

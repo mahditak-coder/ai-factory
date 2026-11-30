@@ -112,7 +112,8 @@ def explicit_decision(project: str, decision_id: str, reason: str, actor: str) -
 
 def evaluate(project: str, engine: str, do_build: bool = True) -> dict:
     """REAL end-to-end quality evaluation; no fabricated evidence."""
-    inv = _call(project, "project.inspect", {}, ["project:read"])
+    eval_id = "eval-" + secrets.token_hex(8)
+    inv = _call(project, "project.inspect", {}, ["project:read"], eval_id)
     inv_out = inv.get("output") or {}
     all_rels = []
     for key in ("files", "test_files"):
@@ -125,17 +126,19 @@ def evaluate(project: str, engine: str, do_build: bool = True) -> dict:
     files = {}
     read_calls = []
     for rel in rels:
-        r = _call(project, "project.read_file", {"path": rel}, ["project:read"])
+        r = _call(project, "project.read_file", {"path": rel}, ["project:read"],
+                  eval_id)
         read_calls.append({"path": rel, "call_id": r["call_id"], "status": r["status"]})
         if r["status"] == PASS and (r["output"] or {}).get("text"):
             files[rel] = r["output"]["text"]
 
-    tests = _call(project, "tests.run", {}, ["tests:run"])
-    sec = _call(project, "security.scan", {"mode": "export"}, ["security:read"])
+    tests = _call(project, "tests.run", {}, ["tests:run"], eval_id)
+    sec = _call(project, "security.scan", {"mode": "export"},
+                ["security:read"], eval_id)
     shot = _call(project, "shell.safe_run", {
         "command": "chromium-browser --headless=new --no-sandbox --disable-gpu "
                    "--window-size=1280,800 --screenshot=quality/preview.png "
-                   "http://127.0.0.1:0/"}, ["shell:execute"])
+                   "http://127.0.0.1:0/"}, ["shell:execute"], eval_id)
 
     build_ms = None
     build = {"status": BLOCKED, "ok": False, "error": "build not executed",
@@ -235,6 +238,7 @@ def evaluate(project: str, engine: str, do_build: bool = True) -> dict:
 
     report = {
         "schema": "afnext-p5-quality-1.0", "project": project, "engine": engine,
+        "evaluation_id": eval_id,
         "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "dimensions": dims, "findings": findings,
         "quality_score": quality_score(dims),
@@ -252,7 +256,8 @@ def evaluate(project: str, engine: str, do_build: bool = True) -> dict:
     }
     evidence = {
         "schema": "afnext-p5-release-evidence-1.0", "project": project,
-        "engine": engine, "at": report["at"], "decision": decision,
+        "engine": engine, "evaluation_id": eval_id,
+        "at": report["at"], "decision": decision,
         "reasons": reasons, "quality_score": report["quality_score"],
         "source_digests": digests, "artifacts": build["artifacts"],
         "build_evidence": build["evidence"],
@@ -337,6 +342,10 @@ def canonical_release_evidence(project: str, artifact_path: str = "") -> dict:
     if not isinstance(report.get("findings"), list) or not report.get("at"):
         raise ValueError("canonical-quality-evidence-incomplete")
 
+    eval_id = str(report.get("evaluation_id") or "")
+    if not eval_id or evidence.get("evaluation_id") != eval_id:
+        raise ValueError("canonical-quality-evaluation-id-missing")
+
     # Receipt authenticity: every referenced call_id must exist in the REAL
     # durable tool receipt store, bound to this project, tool, evaluation time
     # and a real recorded outcome. Arbitrary/forged strings are rejected.
@@ -362,6 +371,13 @@ def canonical_release_evidence(project: str, artifact_path: str = "") -> dict:
         rec_at = str(row.get("at") or "")
         if not rec_at or rec_at > str(report.get("at")):
             raise ValueError("canonical-quality-receipt-run-mismatch")
+        if str(row.get("task_id") or "") != eval_id:
+            raise ValueError("canonical-quality-receipt-run-mismatch")
+        req = str(row.get("request_id") or "")
+        if not req:
+            raise ValueError("canonical-quality-receipt-identity-mismatch")
+        if not row.get("lifecycle") == "TERMINAL":
+            raise ValueError("canonical-quality-receipt-unresolved")
         return row
 
     for key, tool in required.items():

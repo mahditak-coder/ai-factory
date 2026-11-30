@@ -235,6 +235,7 @@ def _finalize_unlocked(receipts: dict, call_id: str, event: dict) -> dict:
     rec = dict(old or {"call_id": call_id})
     rec.update({"call_id": call_id,
                 "request_id": str(event.get("request_id") or rec.get("request_id") or ""),
+                "task_id": str(event.get("task_id") or rec.get("task_id") or ""),
                 "tool": str(event.get("tool") or rec.get("tool") or ""),
                 "project": str(event.get("project") or rec.get("project") or ""),
                 "status": terminal_status,

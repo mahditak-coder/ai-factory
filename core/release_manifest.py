@@ -874,6 +874,10 @@ def record_release(manifest: dict, *, decision: str, session_id: str,
             if (_sha(snap) != snap_manifest["artifact_sha256"] or
                     _sha(ev_snap) != ev_meta["sha256"]):
                 raise ReleaseError("snapshot-hash-mismatch")
+            # FINAL boundary: canonical report/evidence are re-read AFTER the
+            # snapshots exist and IMMEDIATELY before the durable ledger commit.
+            _hook("release-final-quality")
+            _require_canonical_release(snap_manifest)
             entry["seq"] = 1 + len([r for r in data["releases"]
                                     if r.get("kind") == "release" and
                                     r.get("project") == entry["project"] and
